@@ -77,6 +77,7 @@ function loadHostConfig(configPath) {
     if (names.length === 0) {
         throw new types_1.ToolError(`config file lists no servers under "mcpServers": ${abs}`);
     }
+    const warnings = [];
     const servers = names.map((name) => {
         const entry = serversObj[name];
         if (!entry || typeof entry !== "object") {
@@ -97,6 +98,9 @@ function loadHostConfig(configPath) {
             }
             if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
                 throw new types_1.ToolError(`server "${name}" in ${abs} has a "url" with unsupported protocol ${JSON.stringify(parsedUrl.protocol)} (http/https only)`);
+            }
+            if (entry.headers !== undefined) {
+                warnings.push(`server "${name}": headers in the config are not sent by plugpass's URL checks (the probe is unauthenticated unless the server is open) — the "headers" field for this entry is ignored`);
             }
             return { name, command: "", args: [], url: entry.url };
         }
@@ -136,5 +140,5 @@ function loadHostConfig(configPath) {
             ...(cwd ? { cwd } : {}),
         };
     });
-    return { path: abs, servers };
+    return { path: abs, servers, warnings };
 }

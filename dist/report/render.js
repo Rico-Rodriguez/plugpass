@@ -2,6 +2,13 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.renderServerReport = renderServerReport;
 exports.renderSummary = renderSummary;
+/** "L4 eval, L5 profiles" — the skipped layers of a report, named. */
+function skippedNames(report) {
+    return report.layers
+        .filter((l) => l.skipped)
+        .map((l) => `${l.layer} ${l.label}`)
+        .join(", ");
+}
 /** The per-server block: heading, one line per layer, verdict. */
 function renderServerReport(report) {
     const out = [report.heading];
@@ -9,9 +16,17 @@ function renderServerReport(report) {
         const mark = layer.skipped ? "SKIP" : layer.ok ? "PASS" : "FAIL";
         out.push(`  ${layer.layer} ${layer.label.padEnd(10)}${mark}  ${layer.detail}`);
     }
-    out.push(report.green
-        ? "  VERDICT: GREEN — all layers pass"
-        : "  VERDICT: NOT GREEN — see failing layer above");
+    if (!report.green) {
+        out.push("  VERDICT: NOT GREEN — see failing layer above");
+    }
+    else if (report.layers.some((l) => l.skipped)) {
+        // A GREEN built only from the layers that ran must not claim all
+        // layers passed: name the ones that were not run.
+        out.push(`  VERDICT: GREEN — all checked layers pass (not run: ${skippedNames(report)})`);
+    }
+    else {
+        out.push("  VERDICT: GREEN — all layers pass");
+    }
     return out.join("\n");
 }
 /** The one-line summary, built for READMEs and PR comments. */
@@ -25,6 +40,9 @@ function renderSummary(report) {
         let line = `plugpass: GREEN · ${passed}/${total} layers pass`;
         if (report.serverInfo) {
             line += ` · ${report.serverInfo.name} v${report.serverInfo.version} · ${report.serverInfo.toolCount} tool(s)`;
+        }
+        if (report.layers.some((l) => l.skipped)) {
+            line += ` (not run: ${skippedNames(report)})`;
         }
         return line;
     }

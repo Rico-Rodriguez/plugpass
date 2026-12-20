@@ -559,11 +559,14 @@ async function evaluateL6(url, probe, timeoutMs) {
         return layerFromSteps(url, steps, { outcome: "chain-failed", steps });
     }
     const authorizationServer = servers[0];
+    const multiServerNote = servers.length > 1
+        ? ` (note: ${servers.length} authorization servers were listed; only the first was walked)`
+        : "";
     steps.push({
         step: 1,
         name: STEP1,
         ok: true,
-        detail: `found at ${(0, redact_1.redactUrl)(metadataUrl)}${metadataRedirect} — authorization server: ${(0, redact_1.redactUrl)(authorizationServer)}${resourceNote}`,
+        detail: `found at ${(0, redact_1.redactUrl)(metadataUrl)}${metadataRedirect} — authorization server: ${(0, redact_1.redactUrl)(authorizationServer)}${resourceNote}${multiServerNote}`,
         url: metadataUrl,
     });
     // ---- Step 2: authorization-server metadata (RFC 8414 / OIDC) ---------

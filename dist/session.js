@@ -58,12 +58,17 @@ const ENV_ALLOWLIST = [
     "PROCESSOR_ARCHITECTURE",
     "OS",
 ];
+const ENV_ALLOWLIST_LOWER = new Set(ENV_ALLOWLIST.map((k) => k.toLowerCase()));
 function buildChildEnv(target) {
     const env = {};
     for (const [key, value] of Object.entries(process.env)) {
         if (value === undefined)
             continue;
-        if (ENV_ALLOWLIST.includes(key) || key.startsWith("LC_")) {
+        // Case-insensitive match: Windows names its variable "Path", not
+        // "PATH" — a case-sensitive match spawned Windows children with no
+        // PATH at all. The original key casing is preserved when copying.
+        if (ENV_ALLOWLIST_LOWER.has(key.toLowerCase()) ||
+            key.toLowerCase().startsWith("lc_")) {
             env[key] = value;
         }
     }
@@ -85,6 +90,10 @@ class Session {
     lines = [];
     /** Lines not retained because MAX_LINES was reached. */
     droppedLineCount = 0;
+    /** Dropped lines that were NOT valid JSON-RPC (subset of droppedLineCount). */
+    droppedBadLineCount = 0;
+    /** The first dropped non-protocol line, retained as L1 evidence. */
+    firstDroppedBadLine = null;
     /** True when stderr capture hit its cap and was truncated. */
     stderrTruncated = false;
     /** Set when writing to the child's stdin failed asynchronously (EPIPE). */
@@ -333,6 +342,12 @@ class Session {
         }
         else {
             this.droppedLineCount++;
+            if (!valid) {
+                this.droppedBadLineCount++;
+                if (this.firstDroppedBadLine === null) {
+                    this.firstDroppedBadLine = raw;
+                }
+            }
         }
         if (valid && this.onMessage) {
             for (const msg of messages) {

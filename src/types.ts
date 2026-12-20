@@ -215,6 +215,13 @@ export interface ServerReport {
    * dropped (audit item #30). Present only when the server wrote any.
    */
   stderr?: string;
+  /**
+   * Present when the server process exited on its own before plugpass
+   * disposed of it (captured before dispose, so teardown exits plugpass
+   * itself provoked are never reported here). Disclosure only — no
+   * layer's verdict depends on it.
+   */
+  exit?: ExitInfo;
   /** Present only when the handshake completed. */
   serverInfo?: {
     name: string;

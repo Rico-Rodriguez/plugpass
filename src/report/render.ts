@@ -1,5 +1,13 @@
 import type { ServerReport } from "../types";
 
+/** "L4 eval, L5 profiles" — the skipped layers of a report, named. */
+function skippedNames(report: ServerReport): string {
+  return report.layers
+    .filter((l) => l.skipped)
+    .map((l) => `${l.layer} ${l.label}`)
+    .join(", ");
+}
+
 /** The per-server block: heading, one line per layer, verdict. */
 export function renderServerReport(report: ServerReport): string {
   const out: string[] = [report.heading];
@@ -9,11 +17,17 @@ export function renderServerReport(report: ServerReport): string {
       `  ${layer.layer} ${layer.label.padEnd(10)}${mark}  ${layer.detail}`,
     );
   }
-  out.push(
-    report.green
-      ? "  VERDICT: GREEN — all layers pass"
-      : "  VERDICT: NOT GREEN — see failing layer above",
-  );
+  if (!report.green) {
+    out.push("  VERDICT: NOT GREEN — see failing layer above");
+  } else if (report.layers.some((l) => l.skipped)) {
+    // A GREEN built only from the layers that ran must not claim all
+    // layers passed: name the ones that were not run.
+    out.push(
+      `  VERDICT: GREEN — all checked layers pass (not run: ${skippedNames(report)})`,
+    );
+  } else {
+    out.push("  VERDICT: GREEN — all layers pass");
+  }
   return out.join("\n");
 }
 
@@ -28,6 +42,9 @@ export function renderSummary(report: ServerReport): string {
     let line = `plugpass: GREEN · ${passed}/${total} layers pass`;
     if (report.serverInfo) {
       line += ` · ${report.serverInfo.name} v${report.serverInfo.version} · ${report.serverInfo.toolCount} tool(s)`;
+    }
+    if (report.layers.some((l) => l.skipped)) {
+      line += ` (not run: ${skippedNames(report)})`;
     }
     return line;
   }

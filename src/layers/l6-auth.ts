@@ -690,11 +690,15 @@ export async function evaluateL6(
     return layerFromSteps(url, steps, { outcome: "chain-failed", steps });
   }
   const authorizationServer = servers[0] as string;
+  const multiServerNote =
+    servers.length > 1
+      ? ` (note: ${servers.length} authorization servers were listed; only the first was walked)`
+      : "";
   steps.push({
     step: 1,
     name: STEP1,
     ok: true,
-    detail: `found at ${redactUrl(metadataUrl)}${metadataRedirect} — authorization server: ${redactUrl(authorizationServer)}${resourceNote}`,
+    detail: `found at ${redactUrl(metadataUrl)}${metadataRedirect} — authorization server: ${redactUrl(authorizationServer)}${resourceNote}${multiServerNote}`,
     url: metadataUrl,
   });
 

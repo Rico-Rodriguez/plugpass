@@ -400,6 +400,9 @@ async function main() {
     try {
         if (parsed.configPath) {
             const config = (0, config_1.loadHostConfig)(parsed.configPath);
+            for (const warning of config.warnings) {
+                console.error(warning);
+            }
             if (!parsed.json) {
                 console.log(`config: ${config.path} — ${config.servers.length} server(s)`);
             }
@@ -408,6 +411,13 @@ async function main() {
             const jsonEntries = [];
             for (const server of config.servers) {
                 try {
+                    if (server.url && (parsed.evalOpts || parsed.profiles)) {
+                        const flags = [
+                            ...(parsed.evalOpts ? ["--eval"] : []),
+                            ...(parsed.profiles ? ["--profiles"] : []),
+                        ].join("/");
+                        console.error(`[${server.name}] note: ${flags} do not apply to URL targets — skipped for this entry`);
+                    }
                     const report = server.url
                         ? await (0, check_1.runUrlCheck)(server.url, {
                             timeoutMs: parsed.timeoutMs,

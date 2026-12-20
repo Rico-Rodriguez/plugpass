@@ -131,11 +131,14 @@ class McpAdapter {
                 missing.push("protocolVersion");
             }
             if (typeof result.capabilities !== "object" ||
-                result.capabilities === null) {
+                result.capabilities === null ||
+                Array.isArray(result.capabilities)) {
                 missing.push("capabilities");
             }
             const serverInfo = result.serverInfo;
-            if (typeof serverInfo !== "object" || serverInfo === null) {
+            if (typeof serverInfo !== "object" ||
+                serverInfo === null ||
+                Array.isArray(serverInfo)) {
                 missing.push("serverInfo");
             }
             else {

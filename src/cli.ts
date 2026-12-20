@@ -452,6 +452,9 @@ async function main(): Promise<number> {
   try {
     if (parsed.configPath) {
       const config = loadHostConfig(parsed.configPath);
+      for (const warning of config.warnings) {
+        console.error(warning);
+      }
       if (!parsed.json) {
         console.log(
           `config: ${config.path} — ${config.servers.length} server(s)`,
@@ -462,6 +465,15 @@ async function main(): Promise<number> {
       const jsonEntries: JsonConfigEntry[] = [];
       for (const server of config.servers) {
         try {
+          if (server.url && (parsed.evalOpts || parsed.profiles)) {
+            const flags = [
+              ...(parsed.evalOpts ? ["--eval"] : []),
+              ...(parsed.profiles ? ["--profiles"] : []),
+            ].join("/");
+            console.error(
+              `[${server.name}] note: ${flags} do not apply to URL targets — skipped for this entry`,
+            );
+          }
           const report = server.url
             ? await runUrlCheck(server.url, {
                 timeoutMs: parsed.timeoutMs,

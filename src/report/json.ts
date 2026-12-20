@@ -29,6 +29,8 @@ export interface JsonServerReport {
     auth?: ServerReport["layers"][number]["auth"];
   }>;
   serverInfo?: ServerReport["serverInfo"];
+  /** The server's self-exit before dispose, when it exited on its own. */
+  exit?: ServerReport["exit"];
   /** The server's stderr (capped excerpt), when it wrote any. */
   stderr?: string;
   summary: string;
@@ -69,6 +71,7 @@ export function toJsonServerReport(
       ...(l.auth !== undefined ? { auth: l.auth } : {}),
     })),
     ...(report.serverInfo ? { serverInfo: report.serverInfo } : {}),
+    ...(report.exit ? { exit: report.exit } : {}),
     ...(report.stderr ? { stderr: report.stderr } : {}),
     summary,
   };

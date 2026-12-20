@@ -206,11 +206,51 @@ function makeBadArgs(tool) {
             note: `omitted the required argument(s): ${required.join(", ")}`,
         };
     }
-    const props = isRecord(schema.properties) ? Object.keys(schema.properties) : [];
-    if (props.length > 0) {
+    const props = isRecord(schema.properties) ? schema.properties : {};
+    // Craft the wrong-type value AGAINST the property's declared type:
+    // putting an object into an object-typed property is schema-valid,
+    // and a correctly-validating server that accepts it is not failing
+    // to validate — the probe was. Pick, for the first property with a
+    // violable declared type, a value of a different type.
+    const ALL_TYPES = ["string", "number", "integer", "boolean", "object", "array", "null"];
+    const candidates = [
+        { value: "plugpass-wrong-type", typeName: "string", covers: ["string"] },
+        { value: { __plugpass_probe: "wrong-type" }, typeName: "object", covers: ["object"] },
+        { value: ["plugpass-wrong-type"], typeName: "array", covers: ["array"] },
+        { value: 1, typeName: "number", covers: ["number", "integer"] },
+        { value: true, typeName: "boolean", covers: ["boolean"] },
+        { value: null, typeName: "null", covers: ["null"] },
+    ];
+    for (const [prop, rawSub] of Object.entries(props)) {
+        if (!isRecord(rawSub))
+            continue;
+        const declaredRaw = rawSub.type;
+        const declared = typeof declaredRaw === "string"
+            ? [declaredRaw]
+            : Array.isArray(declaredRaw) &&
+                declaredRaw.every((t) => typeof t === "string")
+                ? declaredRaw
+                : null;
+        if (!declared || declared.length === 0)
+            continue;
+        if (!declared.every((t) => ALL_TYPES.includes(t)))
+            continue;
+        let probe;
+        if (declared.length === 1) {
+            // The canonical mismatches: object/array get a string; the
+            // scalar types get an object.
+            const want = declared[0] === "object" || declared[0] === "array" ? "string" : "object";
+            probe = candidates.find((c) => c.typeName === want);
+        }
+        else {
+            probe = candidates.find((c) => !c.covers.some((t) => declared.includes(t)));
+        }
+        if (!probe)
+            continue;
+        const declaredText = declared.length === 1 ? `"${declared[0]}"` : declared.map((t) => `"${t}"`).join(" or ");
         return {
-            args: { [props[0]]: { __plugpass_probe: "wrong-type" } },
-            note: `gave "${props[0]}" an object where the schema does not ask for one`,
+            args: { [prop]: probe.value },
+            note: `gave "${prop}" a ${probe.typeName} where the schema declares type ${declaredText}`,
         };
     }
     return null;
@@ -231,7 +271,7 @@ async function runErrorProbe(tool, allTools, adapter, opts, transcript, budget) 
         return {
             verdict: "not-probed",
             text: "error probe skipped",
-            detail: "the tool's schema declares no arguments to violate, so there is no bad call to recover from",
+            detail: "the tool's schema declares no arguments with a violable declared type, so there is no bad call to recover from",
         };
     }
     if (budget.remaining <= 0) {

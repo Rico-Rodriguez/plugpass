@@ -12,6 +12,7 @@ const l4_eval_1 = require("./layers/l4-eval");
 const l5_profiles_1 = require("./layers/l5-profiles");
 const l6_auth_1 = require("./layers/l6-auth");
 const engine_1 = require("./profiles/engine");
+const redact_1 = require("./redact");
 const session_1 = require("./session");
 Object.defineProperty(exports, "SETTLE_MS", { enumerable: true, get: function () { return session_1.SETTLE_MS; } });
 const types_1 = require("./types");
@@ -48,6 +49,7 @@ async function runCheck(target, opts) {
     let handshake = null;
     let adapter = null;
     let l4Result = null;
+    let exitBeforeDispose = null;
     try {
         settle = await session.waitForSettle(session_1.SETTLE_MS);
         if (settle === "spawn-error") {
@@ -87,6 +89,11 @@ async function runCheck(target, opts) {
             // already exercised the session well past this window.)
             await session.waitForSettle(session_1.OBSERVE_MS);
         }
+        // Capture the exit state BEFORE the finally-block dispose: an exit
+        // already recorded here is one the server did on its own, while an
+        // exit that only appears after dispose is teardown plugpass itself
+        // provoked. Disclosure only — no verdict reads this.
+        exitBeforeDispose = session.exit;
     }
     finally {
         // Audit item #19: disposal is guaranteed on EVERY path — a provider
@@ -96,7 +103,13 @@ async function runCheck(target, opts) {
         await session.dispose();
     }
     const exit = session.exit;
-    const stderrFirst = session.firstStderrLine();
+    // stderr is quoted in layer details and attached to the report; a
+    // server that logs credential material must not leak it into CI logs
+    // through plugpass — redact before any use.
+    const rawStderrFirst = session.firstStderrLine();
+    const stderrFirst = rawStderrFirst
+        ? (0, redact_1.redactSecrets)(rawStderrFirst)
+        : rawStderrFirst;
     const stderrFull = session.stderrText();
     // "Died during launch" is a judgement over the whole startup, not just the
     // settle window: a process that exits before it ever answers initialize
@@ -108,14 +121,24 @@ async function runCheck(target, opts) {
             handshake.outcome.status === "exited");
     const layers = [];
     if (want("L0")) {
-        layers.push(diedDuringLaunch
+        const l0 = diedDuringLaunch
             ? (0, l0_launch_1.evaluateL0)({
                 status: "exited",
                 code: exit?.code ?? null,
                 signal: exit?.signal ?? null,
                 stderrFirst,
             })
-            : (0, l0_launch_1.evaluateL0)({ status: "alive", settleMs: session_1.SETTLE_MS }));
+            : (0, l0_launch_1.evaluateL0)({ status: "alive", settleMs: session_1.SETTLE_MS });
+        // Disclosure only: a server that completed the handshake and then
+        // exited on its own before dispose is worth a plain note, but no
+        // layer fails for it (whether it should fail is an open decision).
+        if (!diedDuringLaunch &&
+            handshake !== null &&
+            handshake.stage === "done" &&
+            exitBeforeDispose) {
+            l0.detail += ` Note: the server exited on its own (${describeExit(exitBeforeDispose.code, exitBeforeDispose.signal)}) after the handshake completed.`;
+        }
+        layers.push(l0);
     }
     if (want("L1")) {
         // The stream evidence is real even when the server died during launch:
@@ -127,7 +150,11 @@ async function runCheck(target, opts) {
             layers.push(notReached("L1", "stream", `server exited during launch (${describeExit(exit?.code ?? null, exit?.signal ?? null)}) before writing anything to stdout`));
         }
         else {
-            layers.push((0, l1_stream_1.evaluateL1)(session.lines));
+            layers.push((0, l1_stream_1.evaluateL1)(session.lines, {
+                droppedLineCount: session.droppedLineCount,
+                droppedBadLineCount: session.droppedBadLineCount,
+                firstDroppedBadLine: session.firstDroppedBadLine,
+            }));
         }
     }
     if (want("L2")) {
@@ -217,10 +244,16 @@ async function runCheck(target, opts) {
         green,
         elapsedMs,
         serverInfo,
+        ...(exitBeforeDispose ? { exit: exitBeforeDispose } : {}),
         // stderr is attached to the report (audit item #30), capped — it is
         // the server's own diagnostic channel and must not vanish silently.
         ...(stderrFull.trim()
-            ? { stderr: stderrFull.slice(0, 8192) }
+            ? {
+                stderr: (0, redact_1.redactSecrets)(stderrFull.slice(0, 8192)) +
+                    (session.stderrTruncated
+                        ? "\n[stderr truncated — the server wrote more than plugpass retains]"
+                        : ""),
+            }
             : {}),
     };
 }

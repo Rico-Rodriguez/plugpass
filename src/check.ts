@@ -8,9 +8,11 @@ import { evaluateL5 } from "./layers/l5-profiles";
 import { evaluateL0Url, evaluateL6, probeUrlTarget } from "./layers/l6-auth";
 import type { ModelProvider } from "./models";
 import { runProfiles } from "./profiles/engine";
+import { redactSecrets } from "./redact";
 import { Session, OBSERVE_MS, SETTLE_MS } from "./session";
 import {
   ToolError,
+  type ExitInfo,
   type HostProfile,
   type LayerId,
   type LayerResult,
@@ -83,6 +85,7 @@ export async function runCheck(
   let handshake: HandshakeOutcome | null = null;
   let adapter: McpAdapter | null = null;
   let l4Result: LayerResult | null = null;
+  let exitBeforeDispose: ExitInfo | null = null;
   try {
     settle = await session.waitForSettle(SETTLE_MS);
 
@@ -128,6 +131,11 @@ export async function runCheck(
       // already exercised the session well past this window.)
       await session.waitForSettle(OBSERVE_MS);
     }
+    // Capture the exit state BEFORE the finally-block dispose: an exit
+    // already recorded here is one the server did on its own, while an
+    // exit that only appears after dispose is teardown plugpass itself
+    // provoked. Disclosure only — no verdict reads this.
+    exitBeforeDispose = session.exit;
   } finally {
     // Audit item #19: disposal is guaranteed on EVERY path — a provider
     // error mid-eval used to skip dispose() entirely, orphaning the
@@ -137,7 +145,13 @@ export async function runCheck(
   }
 
   const exit = session.exit;
-  const stderrFirst = session.firstStderrLine();
+  // stderr is quoted in layer details and attached to the report; a
+  // server that logs credential material must not leak it into CI logs
+  // through plugpass — redact before any use.
+  const rawStderrFirst = session.firstStderrLine();
+  const stderrFirst = rawStderrFirst
+    ? redactSecrets(rawStderrFirst)
+    : rawStderrFirst;
   const stderrFull = session.stderrText();
 
   // "Died during launch" is a judgement over the whole startup, not just the
@@ -152,16 +166,26 @@ export async function runCheck(
 
   const layers: LayerResult[] = [];
   if (want("L0")) {
-    layers.push(
-      diedDuringLaunch
-        ? evaluateL0({
-            status: "exited",
-            code: exit?.code ?? null,
-            signal: exit?.signal ?? null,
-            stderrFirst,
-          })
-        : evaluateL0({ status: "alive", settleMs: SETTLE_MS }),
-    );
+    const l0 = diedDuringLaunch
+      ? evaluateL0({
+          status: "exited",
+          code: exit?.code ?? null,
+          signal: exit?.signal ?? null,
+          stderrFirst,
+        })
+      : evaluateL0({ status: "alive", settleMs: SETTLE_MS });
+    // Disclosure only: a server that completed the handshake and then
+    // exited on its own before dispose is worth a plain note, but no
+    // layer fails for it (whether it should fail is an open decision).
+    if (
+      !diedDuringLaunch &&
+      handshake !== null &&
+      handshake.stage === "done" &&
+      exitBeforeDispose
+    ) {
+      l0.detail += ` Note: the server exited on its own (${describeExit(exitBeforeDispose.code, exitBeforeDispose.signal)}) after the handshake completed.`;
+    }
+    layers.push(l0);
   }
   if (want("L1")) {
     // The stream evidence is real even when the server died during launch:
@@ -178,7 +202,13 @@ export async function runCheck(
         ),
       );
     } else {
-      layers.push(evaluateL1(session.lines));
+      layers.push(
+        evaluateL1(session.lines, {
+          droppedLineCount: session.droppedLineCount,
+          droppedBadLineCount: session.droppedBadLineCount,
+          firstDroppedBadLine: session.firstDroppedBadLine,
+        }),
+      );
     }
   }
   if (want("L2")) {
@@ -291,10 +321,17 @@ export async function runCheck(
     green,
     elapsedMs,
     serverInfo,
+    ...(exitBeforeDispose ? { exit: exitBeforeDispose } : {}),
     // stderr is attached to the report (audit item #30), capped — it is
     // the server's own diagnostic channel and must not vanish silently.
     ...(stderrFull.trim()
-      ? { stderr: stderrFull.slice(0, 8192) }
+      ? {
+          stderr:
+            redactSecrets(stderrFull.slice(0, 8192)) +
+            (session.stderrTruncated
+              ? "\n[stderr truncated — the server wrote more than plugpass retains]"
+              : ""),
+        }
       : {}),
   };
 }

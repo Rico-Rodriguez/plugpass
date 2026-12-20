@@ -6,6 +6,8 @@ export interface LoadedConfig {
   /** Absolute path of the file that was actually read. */
   path: string;
   servers: ServerTarget[];
+  /** Non-fatal problems the caller should surface (never silently dropped config). */
+  warnings: string[];
 }
 
 /**
@@ -59,6 +61,7 @@ export function loadHostConfig(configPath: string): LoadedConfig {
     );
   }
 
+  const warnings: string[] = [];
   const servers: ServerTarget[] = names.map((name) => {
     const entry = (serversObj as Record<string, unknown>)[name] as
       | Record<string, unknown>
@@ -87,6 +90,11 @@ export function loadHostConfig(configPath: string): LoadedConfig {
       if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
         throw new ToolError(
           `server "${name}" in ${abs} has a "url" with unsupported protocol ${JSON.stringify(parsedUrl.protocol)} (http/https only)`,
+        );
+      }
+      if (entry.headers !== undefined) {
+        warnings.push(
+          `server "${name}": headers in the config are not sent by plugpass's URL checks (the probe is unauthenticated unless the server is open) — the "headers" field for this entry is ignored`,
         );
       }
       return { name, command: "", args: [], url: entry.url as string };
@@ -146,5 +154,5 @@ export function loadHostConfig(configPath: string): LoadedConfig {
     };
   });
 
-  return { path: abs, servers };
+  return { path: abs, servers, warnings };
 }

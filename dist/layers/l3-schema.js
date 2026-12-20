@@ -364,6 +364,26 @@ function evaluateL3(tools) {
             });
         }
     }
+    // Duplicate tool names: hosts key tools by name, so two tools
+    // sharing a name cannot both be reached, however clean each schema
+    // is on its own. One finding per duplicated name.
+    const nameCounts = new Map();
+    for (const rawTool of tools) {
+        if (!isRecord(rawTool))
+            continue;
+        if (typeof rawTool.name === "string" && rawTool.name.trim().length > 0) {
+            nameCounts.set(rawTool.name, (nameCounts.get(rawTool.name) ?? 0) + 1);
+        }
+    }
+    for (const [name, count] of nameCounts) {
+        if (count > 1) {
+            findings.push({
+                tool: name,
+                kind: "duplicate-tool-name",
+                message: `hosts key tools by name, so all but one of the ${count} tools named "${name}" are unreachable — the model can never call them`,
+            });
+        }
+    }
     if (findings.length === 0) {
         return {
             ...base,

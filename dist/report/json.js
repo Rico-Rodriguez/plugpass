@@ -36,6 +36,7 @@ function toJsonServerReport(report, summary) {
             ...(l.auth !== undefined ? { auth: l.auth } : {}),
         })),
         ...(report.serverInfo ? { serverInfo: report.serverInfo } : {}),
+        ...(report.exit ? { exit: report.exit } : {}),
         ...(report.stderr ? { stderr: report.stderr } : {}),
         summary,
     };

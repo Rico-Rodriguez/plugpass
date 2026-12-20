@@ -227,14 +227,19 @@ export class McpAdapter {
       }
       if (
         typeof result.capabilities !== "object" ||
-        result.capabilities === null
+        result.capabilities === null ||
+        Array.isArray(result.capabilities)
       ) {
         missing.push("capabilities");
       }
       const serverInfo = result.serverInfo as
         | Record<string, unknown>
         | undefined;
-      if (typeof serverInfo !== "object" || serverInfo === null) {
+      if (
+        typeof serverInfo !== "object" ||
+        serverInfo === null ||
+        Array.isArray(serverInfo)
+      ) {
         missing.push("serverInfo");
       } else {
         if (typeof serverInfo.name !== "string") {

@@ -71,11 +71,21 @@ const ENV_ALLOWLIST: readonly string[] = [
   "OS",
 ];
 
+const ENV_ALLOWLIST_LOWER: ReadonlySet<string> = new Set(
+  ENV_ALLOWLIST.map((k) => k.toLowerCase()),
+);
+
 export function buildChildEnv(target: ServerTarget): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue;
-    if (ENV_ALLOWLIST.includes(key) || key.startsWith("LC_")) {
+    // Case-insensitive match: Windows names its variable "Path", not
+    // "PATH" — a case-sensitive match spawned Windows children with no
+    // PATH at all. The original key casing is preserved when copying.
+    if (
+      ENV_ALLOWLIST_LOWER.has(key.toLowerCase()) ||
+      key.toLowerCase().startsWith("lc_")
+    ) {
       env[key] = value;
     }
   }
@@ -98,6 +108,10 @@ export class Session {
   readonly lines: CapturedLine[] = [];
   /** Lines not retained because MAX_LINES was reached. */
   droppedLineCount = 0;
+  /** Dropped lines that were NOT valid JSON-RPC (subset of droppedLineCount). */
+  droppedBadLineCount = 0;
+  /** The first dropped non-protocol line, retained as L1 evidence. */
+  firstDroppedBadLine: string | null = null;
   /** True when stderr capture hit its cap and was truncated. */
   stderrTruncated = false;
   /** Set when writing to the child's stdin failed asynchronously (EPIPE). */
@@ -346,6 +360,12 @@ export class Session {
       this.lines.push({ raw, jsonRpc: valid, parsed });
     } else {
       this.droppedLineCount++;
+      if (!valid) {
+        this.droppedBadLineCount++;
+        if (this.firstDroppedBadLine === null) {
+          this.firstDroppedBadLine = raw;
+        }
+      }
     }
     if (valid && this.onMessage) {
       for (const msg of messages) {

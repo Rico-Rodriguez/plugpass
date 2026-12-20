@@ -1,0 +1,1 @@
+{"mcpServers":{"good":{"args":["zoo/good-server.js"],"command":"node"},"polluter":{"args":["zoo/stdout-polluter.js"],"command":"node"}}}

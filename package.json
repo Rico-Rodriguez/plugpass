@@ -1,0 +1,32 @@
+{
+  "bin": {
+    "plugpass": "dist/cli.js"
+  },
+  "description": "Plugpass tells MCP server builders which layer broke — launch, stream, handshake, tool schemas, the real-model eval, host behavior profiles, or the remote auth chain — in plain language, locally, with a CI-ready JSON report.",
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [
+    "dist"
+  ],
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "testing",
+    "cli"
+  ],
+  "license": "MIT",
+  "main": "dist/cli.js",
+  "name": "plugpass",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "postbuild": "node -e \"try{require('fs').chmodSync('dist/cli.js',0o755)}catch{}\"",
+    "test": "npm run build && node --test test/*.test.js"
+  },
+  "type": "commonjs",
+  "version": "0.1.0"
+}

@@ -1,0 +1,337 @@
+import { McpAdapter, type HandshakeOutcome, type RawTool } from "../adapter";
+import { Session, OBSERVE_MS, SETTLE_MS } from "../session";
+import type {
+  HostProfile,
+  ProfileFinding,
+  ProfileResult,
+  ProfilesData,
+  ServerTarget,
+} from "../types";
+
+/**
+ * The L5 replay engine.
+ *
+ * The same server can pass in one AI host and be dead in another, so each
+ * profile gets a FRESH session: spawn the server the way a host would,
+ * run the handshake under the profile's own initialize budget, then judge
+ * the captured evidence against the profile's rules (data, in
+ * src/profiles/*.json — this engine contains no per-host branches).
+ *
+ * Findings are recorded in a fixed order — launch/handshake, stdout,
+ * protocol version, tool descriptions, described properties — and the
+ * first failing rule is the one that decided the profile's verdict.
+ */
+
+export interface ProfileRunOptions {
+  /** Per-step timeout for tools/list (the check's --timeout). */
+  timeoutMs: number;
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function hasDescription(v: unknown): boolean {
+  return typeof v === "string" && v.trim().length > 0;
+}
+
+function describeExit(code: number | null, signal: string | null): string {
+  return code !== null ? `exit code ${code}` : `signal ${signal ?? "unknown"}`;
+}
+
+/** Collect "tool.param(.sub)" paths whose schema property has no description. */
+function collectUndescribedProperties(
+  schema: unknown,
+  path: string,
+  out: string[],
+): void {
+  if (!isRecord(schema) || !isRecord(schema.properties)) return;
+  for (const [key, rawSub] of Object.entries(schema.properties)) {
+    const sub: Record<string, unknown> = isRecord(rawSub) ? rawSub : {};
+    const p = path ? `${path}.${key}` : key;
+    if (!hasDescription(sub.description)) out.push(p);
+    collectUndescribedProperties(sub, p, out);
+    if (isRecord(sub.items)) collectUndescribedProperties(sub.items, `${p}[]`, out);
+  }
+}
+
+function buildResult(
+  profile: HostProfile,
+  findings: ProfileFinding[],
+): ProfileResult {
+  const firstFail = findings.find((f) => f.severity === "fail");
+  if (firstFail) {
+    return {
+      profile: profile.name,
+      version: profile.version,
+      ok: false,
+      decidedBy: firstFail.rule,
+      detail: `FAIL — ${firstFail.rule} fail: ${firstFail.message}`,
+      findings,
+    };
+  }
+  const warnings = findings.filter((f) => f.severity === "warn");
+  if (warnings.length > 0) {
+    const w = warnings[0];
+    const more =
+      warnings.length > 1 ? ` (+${warnings.length - 1} more warning(s))` : "";
+    return {
+      profile: profile.name,
+      version: profile.version,
+      ok: true,
+      detail: `PASS — warning: ${w.rule}: ${w.message}${more}`,
+      findings,
+    };
+  }
+  return {
+    profile: profile.name,
+    version: profile.version,
+    ok: true,
+    detail: "PASS",
+    findings,
+  };
+}
+
+/** Map a failed handshake onto the profile rule it violates. */
+function handshakeFailure(
+  outcome: Exclude<HandshakeOutcome, { stage: "done" }>,
+  profile: HostProfile,
+  timeoutMs: number,
+): ProfileFinding {
+  const rules = profile.rules;
+  if (outcome.stage === "initialize") {
+    const o = outcome.outcome;
+    switch (o.status) {
+      case "timeout":
+        return {
+          rule: "initTimeoutMs",
+          severity: "fail",
+          message: `no initialize response within ${rules.initTimeoutMs}ms — this profile's initialize budget`,
+        };
+      case "exited":
+        return {
+          rule: "launch",
+          severity: "fail",
+          message: `server exited before answering initialize (${describeExit(o.code, o.signal)})`,
+        };
+      case "error-response":
+        return {
+          rule: "handshake",
+          severity: "fail",
+          message: `server answered initialize with a JSON-RPC error: ${o.message}`,
+        };
+      case "invalid-result":
+        return {
+          rule: "handshake",
+          severity: "fail",
+          message: `initialize response was not a valid initialize result — missing ${o.missing.join(", ")}. Received: ${o.received}`,
+        };
+      case "unsupported-protocol":
+        return {
+          rule: "acceptedProtocolVersions",
+          severity: "fail",
+          message: `server negotiated protocol ${JSON.stringify(o.version)}, which this profile does not accept (accepts: ${rules.acceptedProtocolVersions.join(", ")})`,
+        };
+    }
+  }
+  // stage === "tools": initialize succeeded, tools/list failed.
+  const o = outcome.outcome;
+  switch (o.status) {
+    case "timeout":
+      return {
+        rule: "handshake",
+        severity: "fail",
+        message: `no tools/list response within ${timeoutMs}ms (timed out)`,
+      };
+    case "exited":
+      return {
+        rule: "launch",
+        severity: "fail",
+        message: `server exited before answering tools/list (${describeExit(o.code, o.signal)})`,
+      };
+    case "error-response":
+      return {
+        rule: "handshake",
+        severity: "fail",
+        message: `server answered tools/list with a JSON-RPC error: ${o.message}`,
+      };
+    case "invalid-result":
+      return {
+        rule: "handshake",
+        severity: "fail",
+        message: `tools/list response did not contain a tools array. Received: ${o.received}`,
+      };
+  }
+}
+
+/** Replay one fresh session under one profile and judge it. */
+async function runOneProfile(
+  target: ServerTarget,
+  profile: HostProfile,
+  opts: ProfileRunOptions,
+): Promise<ProfileResult> {
+  const session = Session.start(target);
+  try {
+    return await replayProfile(session, target, profile, opts);
+  } finally {
+    // Guaranteed on every path (audit item #19): dispose is idempotent,
+    // so the explicit disposes inside replayProfile stay harmless.
+    await session.dispose();
+  }
+}
+
+async function replayProfile(
+  session: Session,
+  target: ServerTarget,
+  profile: HostProfile,
+  opts: ProfileRunOptions,
+): Promise<ProfileResult> {
+  const rules = profile.rules;
+  const findings: ProfileFinding[] = [];
+  const settle = await session.waitForSettle(SETTLE_MS);
+
+  if (settle === "spawn-error") {
+    const err = session.spawnError!;
+    await session.dispose();
+    findings.push({
+      rule: "launch",
+      severity: "fail",
+      message: `could not run "${target.command}": ${err.message}`,
+    });
+    return buildResult(profile, findings);
+  }
+  if (settle === "exited") {
+    const exit = session.exit;
+    const stderrFirst = session.firstStderrLine();
+    await session.dispose();
+    findings.push({
+      rule: "launch",
+      severity: "fail",
+      message:
+        `server exited during launch (${describeExit(exit?.code ?? null, exit?.signal ?? null)})` +
+        (stderrFirst ? `. stderr: ${JSON.stringify(stderrFirst)}` : ""),
+    });
+    return buildResult(profile, findings);
+  }
+
+  const adapter = new McpAdapter(session);
+  const handshake = await adapter.handshake(opts.timeoutMs, rules.initTimeoutMs);
+  if (handshake.stage === "done") {
+    // Audit item #12: same observation window as the main check — a
+    // profile must not certify a stream it stopped watching the instant
+    // tools/list returned.
+    await session.waitForSettle(OBSERVE_MS);
+  }
+  // Dispose before judging the stream: the flush is part of the evidence.
+  await session.dispose();
+
+  if (handshake.stage !== "done") {
+    findings.push(handshakeFailure(handshake, profile, opts.timeoutMs));
+    return buildResult(profile, findings);
+  }
+
+  // Audit item #7: an incompletely read catalog fails under every profile.
+  if (handshake.truncated) {
+    findings.push({
+      rule: "handshake",
+      severity: "fail",
+      message:
+        "tools/list pagination could not be completed — the catalog was not fully read",
+    });
+    return buildResult(profile, findings);
+  }
+
+  // stdout tolerance.
+  const badLines = session.lines.filter((line) => !line.jsonRpc);
+  if (badLines.length > 0) {
+    const firstRaw = badLines[0].raw;
+    const first = firstRaw.length > 120 ? firstRaw.slice(0, 120) + "…" : firstRaw;
+    findings.push({
+      rule: "stdoutTolerance",
+      severity: rules.stdoutTolerance,
+      message:
+        `${badLines.length} non-protocol line(s) on stdout. First offender: ${JSON.stringify(first)} — ` +
+        "hosts read stdout as the protocol stream",
+    });
+  }
+
+  // Negotiated protocol version.
+  if (!rules.acceptedProtocolVersions.includes(handshake.info.protocolVersion)) {
+    findings.push({
+      rule: "acceptedProtocolVersions",
+      severity: "fail",
+      message: `server negotiated protocol ${JSON.stringify(handshake.info.protocolVersion)}, which this profile does not accept (accepts: ${rules.acceptedProtocolVersions.join(", ")})`,
+    });
+  }
+
+  // Audit item #24: tool entries are untrusted data — a null or
+  // schema-less entry used to crash this judge outright (property
+  // access on null). Coerce everything through isRecord first.
+  const tools: Array<Record<string, unknown>> = (handshake.tools ?? []).map(
+    (t) => (isRecord(t) ? t : {}),
+  );
+
+  // Unnamed tools: no host can offer a tool it cannot name.
+  if (rules.requireToolDescriptions !== "ignore") {
+    const unnamed = tools.filter(
+      (t) => typeof t.name !== "string" || !t.name.trim(),
+    ).length;
+    if (unnamed > 0) {
+      findings.push({
+        rule: "requireToolDescriptions",
+        severity: rules.requireToolDescriptions,
+        message: `${unnamed} tool(s) in tools/list have no name — no host can offer an unnamed tool to a model`,
+      });
+    }
+  }
+
+  // Tool descriptions.
+  if (rules.requireToolDescriptions !== "ignore") {
+    const undescribed = tools
+      .map((t) =>
+        typeof t.name === "string" && t.name.trim() ? t.name : "(unnamed tool)",
+      )
+      .filter((_, i) => !hasDescription(tools[i].description));
+    if (undescribed.length > 0) {
+      findings.push({
+        rule: "requireToolDescriptions",
+        severity: rules.requireToolDescriptions,
+        message: `${undescribed.length} tool(s) have no description: ${undescribed.join(", ")} — a model decides when to call a tool from its description, so these are unusable in this host`,
+      });
+    }
+  }
+
+  // Described properties.
+  if (rules.requireDescribedProperties !== "ignore") {
+    const undescribed: string[] = [];
+    for (const tool of tools) {
+      const toolName =
+        typeof tool.name === "string" && tool.name.trim()
+          ? tool.name
+          : "(unnamed tool)";
+      collectUndescribedProperties(tool.inputSchema, toolName, undescribed);
+    }
+    if (undescribed.length > 0) {
+      findings.push({
+        rule: "requireDescribedProperties",
+        severity: rules.requireDescribedProperties,
+        message: `${undescribed.length} parameter(s) have no description: ${undescribed.join(", ")} — the model fills these from their names alone and will often guess wrong`,
+      });
+    }
+  }
+
+  return buildResult(profile, findings);
+}
+
+/** Replay the target under each profile, in order, one fresh session each. */
+export async function runProfiles(
+  target: ServerTarget,
+  profiles: HostProfile[],
+  opts: ProfileRunOptions,
+): Promise<ProfilesData> {
+  const results: ProfileResult[] = [];
+  for (const profile of profiles) {
+    results.push(await runOneProfile(target, profile, opts));
+  }
+  return { results };
+}

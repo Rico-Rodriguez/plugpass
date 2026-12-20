@@ -33,7 +33,10 @@ function isProviderId(value) {
  * from files, never prompted for. A missing key is a ToolError (exit 2)
  * that names the variable, raised before any server is spawned.
  */
-function createProvider(id, model) {
+function createProvider(id, model, opts) {
+    if (opts?.baseUrl !== undefined && id !== "openai") {
+        throw new types_1.ToolError(`--eval-base-url only applies to the openai provider — it points the OpenAI-compatible adapter at another endpoint; the ${id} provider has its own fixed API`);
+    }
     const chosen = model ?? exports.DEFAULT_MODELS[id];
     switch (id) {
         case "anthropic": {
@@ -46,9 +49,12 @@ function createProvider(id, model) {
         case "openai": {
             const key = process.env.OPENAI_API_KEY;
             if (!key) {
-                throw new types_1.ToolError("OPENAI_API_KEY is not set — the openai provider reads its API key from that environment variable only");
+                throw new types_1.ToolError("OPENAI_API_KEY is not set — the openai provider reads its API key from that environment variable only" +
+                    (opts?.baseUrl
+                        ? " (with --eval-base-url, any placeholder value works for endpoints that do not check keys)"
+                        : ""));
             }
-            return new openai_1.OpenAiProvider(chosen, key);
+            return new openai_1.OpenAiProvider(chosen, key, opts?.baseUrl);
         }
         case "ollama":
             return new ollama_1.OllamaProvider(chosen);

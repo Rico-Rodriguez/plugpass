@@ -1,12 +1,32 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.OpenAiProvider = void 0;
+exports.openAiEndpoint = openAiEndpoint;
 const provider_1 = require("./provider");
 /**
  * OpenAI Chat Completions provider. The API key comes from the
  * OPENAI_API_KEY environment variable only.
+ *
+ * The adapter speaks the Chat Completions wire format, which most of the
+ * ecosystem now shares: an optional base URL (--eval-base-url or
+ * OPENAI_BASE_URL) points it at any OpenAI-compatible endpoint — Groq,
+ * OpenRouter, Mistral, DeepSeek, xAI, Gemini's OpenAI endpoint, a local
+ * LM Studio / llama.cpp / vLLM server — with the same key variable.
  */
-const API_URL = "https://api.openai.com/v1/chat/completions";
+const DEFAULT_BASE_URL = "https://api.openai.com/v1";
+/**
+ * Resolve the chat-completions endpoint for a base URL. The base is the
+ * API root (e.g. https://api.groq.com/openai/v1); a base that already
+ * ends in /chat/completions is used verbatim.
+ */
+function openAiEndpoint(baseUrl) {
+    if (!baseUrl)
+        return `${DEFAULT_BASE_URL}/chat/completions`;
+    const trimmed = baseUrl.replace(/\/+$/, "");
+    return trimmed.endsWith("/chat/completions")
+        ? trimmed
+        : `${trimmed}/chat/completions`;
+}
 function toOpenAiTool(tool) {
     return {
         type: "function",
@@ -20,10 +40,12 @@ function toOpenAiTool(tool) {
 class OpenAiProvider {
     model;
     apiKey;
+    baseUrl;
     id = "openai";
-    constructor(model, apiKey) {
+    constructor(model, apiKey, baseUrl) {
         this.model = model;
         this.apiKey = apiKey;
+        this.baseUrl = baseUrl;
     }
     async runToolLoop(req) {
         const messages = [
@@ -33,7 +55,7 @@ class OpenAiProvider {
         let turnsUsed = 0;
         while (turnsUsed < req.maxTurns) {
             turnsUsed++;
-            const response = await (0, provider_1.postJson)(this.id, API_URL, { authorization: `Bearer ${this.apiKey}` }, {
+            const response = await (0, provider_1.postJson)(this.id, openAiEndpoint(this.baseUrl), { authorization: `Bearer ${this.apiKey}` }, {
                 model: this.model,
                 messages,
                 tools: req.tools.map(toOpenAiTool),

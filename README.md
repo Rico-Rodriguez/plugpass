@@ -34,7 +34,7 @@ L0–L3 judge a server with code. But the customer of an MCP server is a model, 
 
 During an eval, executions are bound to the tool under evaluation: a model that tries to call a different catalog tool gets a refusal, not a free run at an unvetted tool. `--max-tools <n>` caps both how many tools are evaluated **and** the total number of real tool executions across the eval; tools the budget never reaches are reported as `not evaluated`, and an eval that evaluated nothing (e.g. `--max-tools 0` against a server with tools) is NOT GREEN.
 
-Three providers, all bring-your-own — keys stay in environment variables on your machine, and Plugpass has no backend to send them to:
+Three built-in providers, all bring-your-own — keys stay in environment variables on your machine, and Plugpass has no backend to send them to:
 
 ```sh
 # Local, no key (Ollama at 127.0.0.1:11434; the model must support tools):
@@ -45,6 +45,13 @@ ANTHROPIC_API_KEY=... plugpass check --eval --provider anthropic -- npx my-mcp-s
 
 # OpenAI (key from OPENAI_API_KEY):
 OPENAI_API_KEY=... plugpass check --eval --provider openai --model gpt-4o-mini -- npx my-mcp-server
+```
+
+Most other providers speak the OpenAI wire format, so the OpenAI adapter doubles as the universal one: `--eval-base-url <url>` (or the `OPENAI_BASE_URL` environment variable) points it at any OpenAI-compatible endpoint — Groq, OpenRouter, Mistral, DeepSeek, xAI, Gemini's OpenAI endpoint, or a local LM Studio / llama.cpp / vLLM server. The key still comes from `OPENAI_API_KEY` (a placeholder works for endpoints that don't check keys), and `--model` names the model on that endpoint:
+
+```sh
+# Groq, for example:
+OPENAI_API_KEY=... plugpass check --eval --eval-base-url https://api.groq.com/openai/v1 --model llama-3.3-70b-versatile -- npx my-mcp-server
 ```
 
 `--provider` implies `--eval`; with neither flag the default provider is Ollama. Defaults: anthropic `claude-sonnet-4-5`, openai `gpt-4o-mini`, ollama `llama3.1`. Every eval run records a full transcript — the task, each model turn, each tool call with its arguments, the server's answers, and the verdict — into the `--json` report under the L4 layer, so a verdict is never an assertion: the transcript is the proof. An L4 failure (any tool not `called OK`, or an unrecoverable error probe) makes the verdict NOT GREEN with exit 1, same as any other layer; if the provider itself can't be reached or the key is missing, that's exit 2 naming what's wrong.
@@ -105,6 +112,9 @@ plugpass check --config <path-to-config.json>
 #   --json            print a machine-readable JSON report instead of the terminal report
 #   --eval            run the L4 real-model eval (off by default; L4 shows SKIP without it)
 #   --provider <id>   anthropic | openai | ollama (implies --eval; default ollama)
+#   --eval-base-url <url>   point the openai provider at any OpenAI-compatible
+#                     endpoint (Groq, OpenRouter, Gemini, local servers, ...);
+#                     implies --provider openai; env fallback OPENAI_BASE_URL
 #   --model <name>    eval model (provider defaults listed above)
 #   --max-tools <n>   evaluate at most n tools in L4, and cap total L4
 #                     tool executions at n (default: all)

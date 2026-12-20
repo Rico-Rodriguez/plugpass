@@ -10,9 +10,28 @@ import {
 /**
  * OpenAI Chat Completions provider. The API key comes from the
  * OPENAI_API_KEY environment variable only.
+ *
+ * The adapter speaks the Chat Completions wire format, which most of the
+ * ecosystem now shares: an optional base URL (--eval-base-url or
+ * OPENAI_BASE_URL) points it at any OpenAI-compatible endpoint — Groq,
+ * OpenRouter, Mistral, DeepSeek, xAI, Gemini's OpenAI endpoint, a local
+ * LM Studio / llama.cpp / vLLM server — with the same key variable.
  */
 
-const API_URL = "https://api.openai.com/v1/chat/completions";
+const DEFAULT_BASE_URL = "https://api.openai.com/v1";
+
+/**
+ * Resolve the chat-completions endpoint for a base URL. The base is the
+ * API root (e.g. https://api.groq.com/openai/v1); a base that already
+ * ends in /chat/completions is used verbatim.
+ */
+export function openAiEndpoint(baseUrl?: string): string {
+  if (!baseUrl) return `${DEFAULT_BASE_URL}/chat/completions`;
+  const trimmed = baseUrl.replace(/\/+$/, "");
+  return trimmed.endsWith("/chat/completions")
+    ? trimmed
+    : `${trimmed}/chat/completions`;
+}
 
 function toOpenAiTool(tool: NeutralTool) {
   return {
@@ -36,6 +55,7 @@ export class OpenAiProvider implements ModelProvider {
   constructor(
     readonly model: string,
     private readonly apiKey: string,
+    private readonly baseUrl?: string,
   ) {}
 
   async runToolLoop(req: ToolLoopRequest): Promise<ToolLoopResult> {
@@ -49,7 +69,7 @@ export class OpenAiProvider implements ModelProvider {
       turnsUsed++;
       const response = await postJson(
         this.id,
-        API_URL,
+        openAiEndpoint(this.baseUrl),
         { authorization: `Bearer ${this.apiKey}` },
         {
           model: this.model,

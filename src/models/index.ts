@@ -36,7 +36,16 @@ export function isProviderId(value: string): value is ProviderId {
  * from files, never prompted for. A missing key is a ToolError (exit 2)
  * that names the variable, raised before any server is spawned.
  */
-export function createProvider(id: ProviderId, model?: string): ModelProvider {
+export function createProvider(
+  id: ProviderId,
+  model?: string,
+  opts?: { baseUrl?: string },
+): ModelProvider {
+  if (opts?.baseUrl !== undefined && id !== "openai") {
+    throw new ToolError(
+      `--eval-base-url only applies to the openai provider — it points the OpenAI-compatible adapter at another endpoint; the ${id} provider has its own fixed API`,
+    );
+  }
   const chosen = model ?? DEFAULT_MODELS[id];
   switch (id) {
     case "anthropic": {
@@ -52,10 +61,13 @@ export function createProvider(id: ProviderId, model?: string): ModelProvider {
       const key = process.env.OPENAI_API_KEY;
       if (!key) {
         throw new ToolError(
-          "OPENAI_API_KEY is not set — the openai provider reads its API key from that environment variable only",
+          "OPENAI_API_KEY is not set — the openai provider reads its API key from that environment variable only" +
+            (opts?.baseUrl
+              ? " (with --eval-base-url, any placeholder value works for endpoints that do not check keys)"
+              : ""),
         );
       }
-      return new OpenAiProvider(chosen, key);
+      return new OpenAiProvider(chosen, key, opts?.baseUrl);
     }
     case "ollama":
       return new OllamaProvider(chosen);

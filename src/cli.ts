@@ -44,6 +44,13 @@ Options:
   --provider <id>    eval provider: anthropic | openai | ollama (implies --eval;
                      default ollama). Keys come from ANTHROPIC_API_KEY /
                      OPENAI_API_KEY; ollama needs no key (127.0.0.1:11434)
+  --eval-base-url <url>
+                     point the openai provider at any OpenAI-compatible
+                     endpoint instead of api.openai.com — Groq, OpenRouter,
+                     Mistral, DeepSeek, xAI, Gemini's OpenAI endpoint, or a
+                     local LM Studio / llama.cpp / vLLM server. Implies
+                     --provider openai; the key still comes from
+                     OPENAI_API_KEY. Env fallback: OPENAI_BASE_URL
   --model <name>     eval model (defaults: anthropic claude-sonnet-4-5,
                      openai gpt-4o-mini, ollama llama3.1)
   --max-tools <n>    evaluate at most n tools in L4 and cap total L4 tool
@@ -157,6 +164,24 @@ function parseProfiles(value: string): HostProfile[] {
   return out;
 }
 
+function parseBaseUrl(value: string | undefined): string {
+  if (!value) throw new ToolError("--eval-base-url needs a URL");
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new ToolError(
+      `--eval-base-url is not a valid URL: ${JSON.stringify(value)}`,
+    );
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new ToolError(
+      `--eval-base-url must be an http(s) URL, got ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
 function parseMaxTools(value: string | undefined): number {
   const n = Number(value);
   if (value === undefined || !Number.isInteger(n) || n < 0) {
@@ -174,6 +199,7 @@ function parseCheckArgs(args: string[]): ParsedArgs {
   let json = false;
   let evalFlag = false;
   let providerId: ProviderId | undefined;
+  let evalBaseUrl: string | undefined;
   let model: string | undefined;
   let maxTools: number | undefined;
   let profiles: HostProfile[] | undefined;
@@ -244,6 +270,14 @@ function parseCheckArgs(args: string[]): ParsedArgs {
       providerId = v;
       continue;
     }
+    if (a === "--eval-base-url" || a.startsWith("--eval-base-url=")) {
+      const v =
+        a === "--eval-base-url"
+          ? args[++i]
+          : a.slice("--eval-base-url=".length);
+      evalBaseUrl = parseBaseUrl(v);
+      continue;
+    }
     if (a === "--model" || a.startsWith("--model=")) {
       const v = a === "--model" ? args[++i] : a.slice("--model=".length);
       if (!v) throw new ToolError("--model needs a model name");
@@ -292,12 +326,28 @@ function parseCheckArgs(args: string[]): ParsedArgs {
   }
 
   // L4 wiring: --provider implies --eval; --model/--max-tools are eval-only.
-  const evalEnabled = evalFlag || providerId !== undefined;
+  // --eval-base-url also implies eval and selects the openai provider
+  // unless one was named. OPENAI_BASE_URL is only a fallback for the
+  // endpoint once eval is on — an env var set for other tools must never
+  // switch the eval on by itself.
+  const evalEnabled =
+    evalFlag || providerId !== undefined || evalBaseUrl !== undefined;
   if (!evalEnabled && (model !== undefined || maxTools !== undefined)) {
     throw new ToolError(
       "--model and --max-tools only make sense with --eval (or --provider)",
     );
   }
+  let envBaseUrl: string | undefined;
+  if (evalEnabled && evalBaseUrl === undefined && process.env.OPENAI_BASE_URL) {
+    try {
+      envBaseUrl = parseBaseUrl(process.env.OPENAI_BASE_URL);
+    } catch {
+      throw new ToolError(
+        `OPENAI_BASE_URL is not a valid http(s) URL: ${JSON.stringify(process.env.OPENAI_BASE_URL)}`,
+      );
+    }
+  }
+  const resolvedBaseUrl = evalBaseUrl ?? envBaseUrl;
   if (only?.has("L4") && !evalEnabled) {
     throw new ToolError(
       "--only L4 needs the eval switched on: pass --eval --provider <anthropic|openai|ollama>",
@@ -329,9 +379,25 @@ function parseCheckArgs(args: string[]): ParsedArgs {
 
   // Constructing the provider validates the API key up front (exit 2,
   // naming the missing env var) instead of after servers have run.
+  const evalProviderId =
+    providerId ?? (resolvedBaseUrl !== undefined ? "openai" : "ollama");
+  // The endpoint reaches the provider when it resolves to openai, or when
+  // the flag was passed explicitly (createProvider then errors clearly if
+  // the named provider cannot use it). An OPENAI_BASE_URL set for other
+  // tools is ignored for anthropic/ollama runs instead of breaking them.
+  const baseUrlForProvider =
+    evalProviderId === "openai" || evalBaseUrl !== undefined
+      ? resolvedBaseUrl
+      : undefined;
   const evalOpts: CheckOptions["eval"] = evalEnabled
     ? {
-        provider: createProvider(providerId ?? "ollama", model),
+        provider: createProvider(
+          evalProviderId,
+          model,
+          baseUrlForProvider !== undefined
+            ? { baseUrl: baseUrlForProvider }
+            : undefined,
+        ),
         ...(maxTools !== undefined ? { maxTools } : {}),
       }
     : undefined;

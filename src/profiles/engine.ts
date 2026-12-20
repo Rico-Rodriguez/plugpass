@@ -241,6 +241,31 @@ async function replayProfile(
     return buildResult(profile, findings);
   }
 
+  // FG-2: a catalog that changed between two lists in the same session
+  // without a notifications/tools/list_changed announcement fails the
+  // handshake rule under every profile, mirroring L2. (An announced
+  // change is legitimate dynamic behavior and is not a finding; a
+  // recheck that could not complete is L2 disclosure only.)
+  if (
+    handshake.catalogRecheck?.changed &&
+    !handshake.catalogRecheck.listChangedNotified
+  ) {
+    const r = handshake.catalogRecheck;
+    const fmt = (names: string[]): string =>
+      names.length === 0
+        ? "none"
+        : names.slice(0, 5).join(", ") +
+          (names.length > 5 ? `, +${names.length - 5} more` : "");
+    findings.push({
+      rule: "handshake",
+      severity: "fail",
+      message:
+        `tools/list catalog changed between two lists in the same session without a ` +
+        `notifications/tools/list_changed notification (added: ${fmt(r.added)}; removed: ${fmt(r.removed)}; changed: ${fmt(r.changedTools)})`,
+    });
+    return buildResult(profile, findings);
+  }
+
   // stdout tolerance.
   const badLines = session.lines.filter((line) => !line.jsonRpc);
   if (badLines.length > 0) {

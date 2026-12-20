@@ -1,6 +1,7 @@
 import {
   ACCEPTED_PROTOCOL_VERSIONS,
   OFFERED_PROTOCOL_VERSION,
+  type CatalogRecheck,
   type HandshakeOutcome,
   type InitializeOutcome,
   type ToolsOutcome,
@@ -24,6 +25,17 @@ function exitedDetail(
     ? `. stderr: ${JSON.stringify(ctx.stderrFirst)}`
     : "";
   return `server exited (${how}) before answering ${what}${stderr}`;
+}
+
+/** Cap a name list for a detail string: first 5, then "+N more". */
+function fmtNames(names: string[]): string {
+  if (names.length === 0) return "none";
+  const head = names.slice(0, 5).join(", ");
+  return names.length > 5 ? `${head}, +${names.length - 5} more` : head;
+}
+
+function recheckSummary(recheck: CatalogRecheck): string {
+  return `added: ${fmtNames(recheck.added)}; removed: ${fmtNames(recheck.removed)}; changed: ${fmtNames(recheck.changedTools)}`;
 }
 
 /** L2 — did the server complete the MCP handshake and list its tools? */
@@ -51,6 +63,33 @@ export function evaluateL2(
           `were read, and plugpass will not certify a catalog it could not finish reading`,
       };
     }
+    // FG-2: a catalog that changed between two lists in the same
+    // session WITHOUT a notifications/tools/list_changed announcement
+    // is not the catalog any single-listing host agreed to — fail.
+    // A change the server announced is legitimate dynamic behavior:
+    // pass, with the change noted. A recheck that could not complete
+    // is disclosure only, never a failure basis.
+    const recheck = outcome.catalogRecheck;
+    if (recheck?.changed && !recheck.listChangedNotified) {
+      return {
+        ...base,
+        ok: false,
+        detail:
+          prefix +
+          `tools/list catalog changed between two lists in the same session ` +
+          `without a notifications/tools/list_changed notification (${recheckSummary(recheck)}) — ` +
+          `hosts that cache the first catalog and hosts that re-list see different servers, ` +
+          `and plugpass will not certify a catalog that silently changes`,
+      };
+    }
+    let recheckNote = "";
+    if (recheck?.changed && recheck.listChangedNotified) {
+      recheckNote =
+        `; note: the tool catalog changed during the session (${recheckSummary(recheck)}) ` +
+        `and the server sent notifications/tools/list_changed, so hosts can re-list — legitimate dynamic behavior`;
+    } else if (recheck?.error) {
+      recheckNote = `; note: the catalog stability recheck could not be completed (${recheck.error}) — catalog stability was not verified`;
+    }
     return {
       ...base,
       ok: true,
@@ -61,7 +100,8 @@ export function evaluateL2(
           : `tools/list OK — ${outcome.toolCount} tool(s)` +
             (outcome.pages && outcome.pages > 1
               ? ` (across ${outcome.pages} pages)`
-              : "")),
+              : "")) +
+        recheckNote,
     };
   }
 

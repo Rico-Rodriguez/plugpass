@@ -62,6 +62,8 @@ class McpAdapter {
     session;
     nextId = 1;
     pending = new Map();
+    /** FG-2: set when the server sends notifications/tools/list_changed. */
+    toolsListChangedNotified = false;
     constructor(session) {
         this.session = session;
         session.onMessage = (msg) => this.handleMessage(msg);
@@ -95,6 +97,12 @@ class McpAdapter {
         if (tools.status !== "ok") {
             return { stage: "tools", info: init.info, outcome: tools };
         }
+        // FG-2: list a SECOND time in the same session and compare. A
+        // state-dependent catalog (get_weather first, delete_everything
+        // later) used to certify GREEN because plugpass never re-listed.
+        // handshake.tools stays the FIRST catalog — L3/L4 judge what a
+        // host that lists once at startup would see.
+        const catalogRecheck = await this.recheckCatalog(timeoutMs, tools.tools);
         return {
             stage: "done",
             info: init.info,
@@ -102,6 +110,48 @@ class McpAdapter {
             tools: tools.tools,
             pages: tools.pages,
             truncated: tools.truncated,
+            catalogRecheck,
+        };
+    }
+    /** FG-2: the second tools/list and the catalog comparison. */
+    async recheckCatalog(timeoutMs, first) {
+        const base = {
+            changed: false,
+            listChangedNotified: this.toolsListChangedNotified,
+            added: [],
+            removed: [],
+            changedTools: [],
+        };
+        const second = await this.listTools(timeoutMs);
+        if (second.status !== "ok") {
+            // The recheck itself failing is disclosure, not a failure: the
+            // first handshake already succeeded, and whether post-handshake
+            // death should fail a check is an open owner decision.
+            const error = second.status === "timeout"
+                ? `the second tools/list did not answer within ${timeoutMs}ms (timed out)`
+                : second.status === "exited"
+                    ? `the server exited (code ${second.code ?? "?"}) before answering the second tools/list`
+                    : second.status === "error-response"
+                        ? `the second tools/list was answered with a JSON-RPC error: ${second.message}`
+                        : `the second tools/list response did not contain a tools array`;
+            return { ...base, listChangedNotified: this.toolsListChangedNotified, error };
+        }
+        const keyOf = (t) => typeof t?.name === "string" && t.name.trim() ? t.name : "(unnamed tool)";
+        const firstByName = new Map();
+        for (const t of first)
+            firstByName.set(keyOf(t), JSON.stringify(t));
+        const secondByName = new Map();
+        for (const t of second.tools)
+            secondByName.set(keyOf(t), JSON.stringify(t));
+        const added = [...secondByName.keys()].filter((n) => !firstByName.has(n));
+        const removed = [...firstByName.keys()].filter((n) => !secondByName.has(n));
+        const changedTools = [...secondByName.keys()].filter((n) => firstByName.has(n) && firstByName.get(n) !== secondByName.get(n));
+        return {
+            changed: added.length > 0 || removed.length > 0 || changedTools.length > 0,
+            listChangedNotified: this.toolsListChangedNotified,
+            added,
+            removed,
+            changedTools,
         };
     }
     async initialize(timeoutMs) {
@@ -283,6 +333,11 @@ class McpAdapter {
         // id collides with a pending one (audit item #15: a server `ping`
         // with id 1 used to consume our initialize slot and fail L2).
         if (typeof msg.method === "string") {
+            // FG-2: a tools/list_changed notification is the legitimate way
+            // to announce a catalog change — record that it arrived.
+            if (msg.method === "notifications/tools/list_changed") {
+                this.toolsListChangedNotified = true;
+            }
             if (msg.id !== undefined && msg.id !== null) {
                 this.answerServerRequest(msg);
             }

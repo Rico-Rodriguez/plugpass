@@ -349,8 +349,15 @@ export function evaluateL3(tools: RawTool[]): LayerResult {
 
     const problems: string[] = [];
     // Audit item #24: the root of a tool's inputSchema describes the
-    // arguments OBJECT — any other root type is a contract error.
-    if (schema.type !== undefined && schema.type !== "object") {
+    // arguments OBJECT — any other root type is a contract error, and
+    // so is a MISSING root type (FG-1): the MCP Tool contract requires
+    // inputSchema to declare "type": "object"; a typeless schema admits
+    // non-object arguments and strict hosts reject it.
+    if (schema.type === undefined) {
+      problems.push(
+        `inputSchema.type is missing — a tool's inputSchema must declare "type": "object" for its arguments`,
+      );
+    } else if (schema.type !== "object") {
       problems.push(
         `inputSchema.type is ${JSON.stringify(schema.type)} — a tool's inputSchema must describe an object of arguments`,
       );

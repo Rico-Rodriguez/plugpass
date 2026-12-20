@@ -81,6 +81,29 @@ export type ToolCallOutcome =
   | { status: "timeout" }
   | { status: "exited"; code: number | null; signal: string | null };
 
+/**
+ * Evidence from the FG-2 catalog recheck: after a successful first
+ * tools/list, the adapter lists AGAIN in the same session and compares.
+ * A catalog that changes is legitimate dynamic behavior ONLY when the
+ * server announced it with notifications/tools/list_changed; a silent
+ * change means hosts that cache the first list and hosts that re-list
+ * see different servers.
+ */
+export interface CatalogRecheck {
+  changed: boolean;
+  /** True when notifications/tools/list_changed arrived this session. */
+  listChangedNotified: boolean;
+  added: string[];
+  removed: string[];
+  changedTools: string[];
+  /**
+   * Set when the second list itself failed (timeout/exit/error): the
+   * recheck could not be completed. Disclosure only — never a failure
+   * basis on its own (post-handshake death is an open decision).
+   */
+  error?: string;
+}
+
 export type HandshakeOutcome =
   | {
       stage: "done";
@@ -93,6 +116,8 @@ export type HandshakeOutcome =
       truncated?: boolean;
       /** True when the server declared no tools capability (none listed). */
       noToolsCapability?: boolean;
+      /** FG-2: the second-list catalog comparison, when tools were listed. */
+      catalogRecheck?: CatalogRecheck;
     }
   | { stage: "initialize"; outcome: Exclude<InitializeOutcome, { status: "ok" }> }
   | {
@@ -148,6 +173,8 @@ function extractResultText(result: Record<string, unknown>): string {
 export class McpAdapter {
   private nextId = 1;
   private readonly pending = new Map<string, (outcome: CallOutcome) => void>();
+  /** FG-2: set when the server sends notifications/tools/list_changed. */
+  private toolsListChangedNotified = false;
 
   constructor(private readonly session: Session) {
     session.onMessage = (msg) => this.handleMessage(msg);
@@ -185,6 +212,12 @@ export class McpAdapter {
     if (tools.status !== "ok") {
       return { stage: "tools", info: init.info, outcome: tools };
     }
+    // FG-2: list a SECOND time in the same session and compare. A
+    // state-dependent catalog (get_weather first, delete_everything
+    // later) used to certify GREEN because plugpass never re-listed.
+    // handshake.tools stays the FIRST catalog — L3/L4 judge what a
+    // host that lists once at startup would see.
+    const catalogRecheck = await this.recheckCatalog(timeoutMs, tools.tools);
     return {
       stage: "done",
       info: init.info,
@@ -192,6 +225,54 @@ export class McpAdapter {
       tools: tools.tools,
       pages: tools.pages,
       truncated: tools.truncated,
+      catalogRecheck,
+    };
+  }
+
+  /** FG-2: the second tools/list and the catalog comparison. */
+  private async recheckCatalog(
+    timeoutMs: number,
+    first: RawTool[],
+  ): Promise<CatalogRecheck> {
+    const base = {
+      changed: false,
+      listChangedNotified: this.toolsListChangedNotified,
+      added: [] as string[],
+      removed: [] as string[],
+      changedTools: [] as string[],
+    };
+    const second = await this.listTools(timeoutMs);
+    if (second.status !== "ok") {
+      // The recheck itself failing is disclosure, not a failure: the
+      // first handshake already succeeded, and whether post-handshake
+      // death should fail a check is an open owner decision.
+      const error =
+        second.status === "timeout"
+          ? `the second tools/list did not answer within ${timeoutMs}ms (timed out)`
+          : second.status === "exited"
+            ? `the server exited (code ${second.code ?? "?"}) before answering the second tools/list`
+            : second.status === "error-response"
+              ? `the second tools/list was answered with a JSON-RPC error: ${second.message}`
+              : `the second tools/list response did not contain a tools array`;
+      return { ...base, listChangedNotified: this.toolsListChangedNotified, error };
+    }
+    const keyOf = (t: RawTool): string =>
+      typeof t?.name === "string" && t.name.trim() ? t.name : "(unnamed tool)";
+    const firstByName = new Map<string, string>();
+    for (const t of first) firstByName.set(keyOf(t), JSON.stringify(t));
+    const secondByName = new Map<string, string>();
+    for (const t of second.tools) secondByName.set(keyOf(t), JSON.stringify(t));
+    const added = [...secondByName.keys()].filter((n) => !firstByName.has(n));
+    const removed = [...firstByName.keys()].filter((n) => !secondByName.has(n));
+    const changedTools = [...secondByName.keys()].filter(
+      (n) => firstByName.has(n) && firstByName.get(n) !== secondByName.get(n),
+    );
+    return {
+      changed: added.length > 0 || removed.length > 0 || changedTools.length > 0,
+      listChangedNotified: this.toolsListChangedNotified,
+      added,
+      removed,
+      changedTools,
     };
   }
 
@@ -404,6 +485,11 @@ export class McpAdapter {
     // id collides with a pending one (audit item #15: a server `ping`
     // with id 1 used to consume our initialize slot and fail L2).
     if (typeof msg.method === "string") {
+      // FG-2: a tools/list_changed notification is the legitimate way
+      // to announce a catalog change — record that it arrived.
+      if (msg.method === "notifications/tools/list_changed") {
+        this.toolsListChangedNotified = true;
+      }
       if (msg.id !== undefined && msg.id !== null) {
         this.answerServerRequest(msg);
       }

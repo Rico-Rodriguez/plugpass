@@ -1,4 +1,5 @@
 import { McpAdapter, type HandshakeOutcome, type RawTool } from "../adapter";
+import { redactSecrets } from "../redact";
 import { Session, OBSERVE_MS, SETTLE_MS } from "../session";
 import type {
   HostProfile,
@@ -209,7 +210,10 @@ async function replayProfile(
       severity: "fail",
       message:
         `server exited during launch (${describeExit(exit?.code ?? null, exit?.signal ?? null)})` +
-        (stderrFirst ? `. stderr: ${JSON.stringify(stderrFirst)}` : ""),
+        // Server stderr is quoted as evidence — scrub credential
+        // shapes first (Run 2 synthesis #7; check.ts already redacts
+        // the same line for the main report, the replay did not).
+        (stderrFirst ? `. stderr: ${JSON.stringify(redactSecrets(stderrFirst))}` : ""),
     });
     return buildResult(profile, findings);
   }
@@ -270,7 +274,10 @@ async function replayProfile(
   const badLines = session.lines.filter((line) => !line.jsonRpc);
   if (badLines.length > 0) {
     const firstRaw = badLines[0].raw;
-    const first = firstRaw.length > 120 ? firstRaw.slice(0, 120) + "…" : firstRaw;
+    const firstSliced = firstRaw.length > 120 ? firstRaw.slice(0, 120) + "…" : firstRaw;
+    // The offending stdout line is quoted verbatim in the finding —
+    // redact credential shapes before quoting (synthesis #7).
+    const first = redactSecrets(firstSliced);
     findings.push({
       rule: "stdoutTolerance",
       severity: rules.stdoutTolerance,

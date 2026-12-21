@@ -3,9 +3,11 @@
 // item #23: plugpass's error probe fires a DELIBERATELY BAD call at
 // every tool — at a destructive tool that is not a probe, it's an
 // incident waiting for a server that executes before validating. The
-// probe must be skipped for destructive tools. Every tools/call is
-// appended to PLUGPASS_CALLS_FILE so the test can prove only the
-// happy-path call ever reached the server.
+// probe must be skipped for destructive tools. Run 2 synthesis #3
+// extended the guard to the happy path: plugpass must not execute a
+// destructive tool during the eval AT ALL. Every tools/call is
+// appended to PLUGPASS_CALLS_FILE so the test can prove NO call ever
+// reached the server.
 const fs = require("fs");
 const readline = require("readline");
 const rl = readline.createInterface({ input: process.stdin });

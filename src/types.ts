@@ -1,6 +1,6 @@
 /** Shared types for Plugpass. */
 
-export const PLUGPASS_VERSION = "0.1.2";
+export const PLUGPASS_VERSION = "0.1.3";
 
 /** A server to check: a command a host would spawn, plus optional config name. */
 export interface ServerTarget {
@@ -63,7 +63,12 @@ export type ToolVerdict =
   | "never-attempted"
   | "call-failed"
   /** The tool was never reached — the --max-tools execution budget ran out. */
-  | "not-evaluated";
+  | "not-evaluated"
+  /**
+   * The tool is annotated destructiveHint: plugpass does not execute
+   * destructive tools during the eval, on either path (Run 2 synthesis #3).
+   */
+  | "skipped-destructive";
 
 /** Error-probe verdict for one tool in L4. */
 export type ProbeVerdict =

@@ -161,8 +161,11 @@ async function readBodyBounded(
 
 /**
  * Fetch with the discipline L6 requires:
- * - one AbortController whose timer spans headers AND body (the audit's
- *   slow-body repro — 110 ms body under a 30 ms budget — now times out);
+ * - ONE deadline for the whole operation — every redirect hop and the
+ *   body read share the same budget (the audit's slow-body repro —
+ *   110 ms body under a 30 ms budget — times out; and since Run 2
+ *   synthesis #8 a redirect chain no longer gets a fresh budget per
+ *   hop, which used to stretch one check to ~6 × the budget);
  * - redirects followed MANUALLY, each hop validated: http/https only,
  *   no https→http downgrade, at most MAX_REDIRECTS hops, and the final
  *   URL reported back so the report shows where the chain really went;
@@ -186,10 +189,19 @@ async function fetchBounded(
       `refusing to fetch a non-HTTP(S) URL: ${redactUrl(startUrl)}`,
     );
   }
+  const deadline = Date.now() + opts.timeoutMs;
   const redirects: string[] = [];
   for (let hop = 0; ; hop++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      const err = new Error(
+        `request timed out — the ${opts.timeoutMs}ms budget for the whole redirect chain was exhausted`,
+      );
+      err.name = "AbortError";
+      throw err;
+    }
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
+    const timer = setTimeout(() => controller.abort(), remaining);
     timer.unref();
     let res: Response;
     try {
@@ -337,7 +349,11 @@ export async function probeUrlTarget(
     return {
       reachable: false,
       elapsedMs: Date.now() - startedAt,
-      error: describeFetchError(err),
+      // Transport errors can embed the raw target URL (Node's fetch
+      // refuses credential-bearing URLs and says so, URL included) —
+      // the error text lands in L0/L6 details, so scrub the URL out of
+      // it the same way the heading is scrubbed (synthesis finding 2).
+      error: describeFetchError(err).split(url).join(redactUrl(url)),
     };
   }
 }
@@ -594,17 +610,76 @@ export async function evaluateL6(
   let metadataUrl: string | undefined;
   let metadataRedirect = "";
   const tried: string[] = [];
+  // Run 2 synthesis #9: a candidate that returns JSON failing the
+  // identity checks below (wrong resource, unusable
+  // authorization_servers) no longer ends the walk — a multi-tenant
+  // host can serve an unrelated document at the root well-known path
+  // and the right one at the path-suffixed path. The first candidate
+  // that PASSES the checks wins; if none does, the first rejection is
+  // the reported failure (the same detail the walk used to produce
+  // for that document).
+  let firstRejection: { url: string; detail: string } | undefined;
   for (const candidate of candidates) {
     const got = await fetchJson(candidate, timeoutMs);
     tried.push(triedDescription(candidate, got));
-    if (got.json) {
-      metadata = got.json;
-      metadataUrl = candidate;
-      if (got.finalUrl && got.finalUrl !== candidate) {
-        metadataRedirect = ` (redirected to ${redactUrl(got.finalUrl)})`;
-      }
-      break;
+    if (!got.json) continue;
+    const doc = got.json;
+    // The metadata must name the resource it was fetched for
+    // (RFC 9728 §3.3): metadata issued for a different resource is a
+    // token-confusion vector, and hosts must refuse it (audit #10).
+    if (
+      "resource" in doc &&
+      (typeof doc.resource !== "string" || doc.resource !== url)
+    ) {
+      firstRejection ??= {
+        url: candidate,
+        detail:
+          `metadata at ${redactUrl(candidate)} names resource ${JSON.stringify(doc.resource)}, but the target is ${redactUrl(url)} — ` +
+          "metadata issued for a different resource must be refused (RFC 9728 §3.3), so the chain ends here",
+      };
+      continue;
     }
+    const docServers = doc.authorization_servers;
+    const docBadEntry = Array.isArray(docServers)
+      ? docServers.findIndex(
+          (s) =>
+            typeof s !== "string" ||
+            (s as string).trim().length === 0 ||
+            !parseHttpUrl(s as string),
+        )
+      : -1;
+    if (!Array.isArray(docServers) || docServers.length === 0 || docBadEntry >= 0) {
+      const why =
+        Array.isArray(docServers) && docServers.length > 0 && docBadEntry >= 0
+          ? `entry ${docBadEntry + 1} (${JSON.stringify(docServers[docBadEntry])}) is not a usable http(s) URL`
+          : "it has no usable \"authorization_servers\" list";
+      firstRejection ??= {
+        url: candidate,
+        detail: `metadata at ${redactUrl(candidate)} cannot continue the chain — ${why}; a host has nowhere to go next`,
+      };
+      continue;
+    }
+    metadata = doc;
+    metadataUrl = candidate;
+    if (got.finalUrl && got.finalUrl !== candidate) {
+      metadataRedirect = ` (redirected to ${redactUrl(got.finalUrl)})`;
+    }
+    break;
+  }
+
+  if ((!metadata || !metadataUrl) && firstRejection) {
+    steps.push({
+      step: 1,
+      name: STEP1,
+      ok: false,
+      detail:
+        firstRejection.detail +
+        (candidates.length > 1
+          ? ` (the other candidate document(s) failed the same identity checks or could not be fetched — tried: ${tried.join("; ")})`
+          : ""),
+      url: firstRejection.url,
+    });
+    return layerFromSteps(url, steps, { outcome: "chain-failed", steps });
   }
 
   if (!metadata || !metadataUrl) {
@@ -644,52 +719,16 @@ export async function evaluateL6(
     return layerFromSteps(url, steps, { outcome: "chain-failed", steps });
   }
 
-  // The metadata must name the resource it was fetched for (RFC 9728
-  // §3.3): metadata issued for a different resource is a token-confusion
-  // vector, and hosts must refuse it (audit item #10).
-  if ("resource" in metadata) {
-    if (typeof metadata.resource !== "string" || metadata.resource !== url) {
-      steps.push({
-        step: 1,
-        name: STEP1,
-        ok: false,
-        detail:
-          `metadata at ${redactUrl(metadataUrl)} names resource ${JSON.stringify(metadata.resource)}, but the target is ${redactUrl(url)} — ` +
-          "metadata issued for a different resource must be refused (RFC 9728 §3.3), so the chain ends here",
-        url: metadataUrl,
-      });
-      return layerFromSteps(url, steps, { outcome: "chain-failed", steps });
-    }
-  }
+  // The accepted metadata already passed both identity checks in the
+  // candidate loop above (resource match when declared, and a usable
+  // authorization_servers list) — what remains is reading the values.
   const resourceNote =
     "resource" in metadata
       ? ""
       : " (note: the metadata declares no \"resource\" identifier)";
 
-  const servers = metadata.authorization_servers;
-  const badEntry = Array.isArray(servers)
-    ? servers.findIndex(
-        (s) =>
-          typeof s !== "string" ||
-          (s as string).trim().length === 0 ||
-          !parseHttpUrl(s as string),
-      )
-    : -1;
-  if (!Array.isArray(servers) || servers.length === 0 || badEntry >= 0) {
-    const why =
-      Array.isArray(servers) && servers.length > 0 && badEntry >= 0
-        ? `entry ${badEntry + 1} (${JSON.stringify(servers[badEntry])}) is not a usable http(s) URL`
-        : "it has no usable \"authorization_servers\" list";
-    steps.push({
-      step: 1,
-      name: STEP1,
-      ok: false,
-      detail: `metadata at ${redactUrl(metadataUrl)} cannot continue the chain — ${why}; a host has nowhere to go next`,
-      url: metadataUrl,
-    });
-    return layerFromSteps(url, steps, { outcome: "chain-failed", steps });
-  }
-  const authorizationServer = servers[0] as string;
+  const servers = metadata.authorization_servers as string[];
+  const authorizationServer = servers[0];
   const multiServerNote =
     servers.length > 1
       ? ` (note: ${servers.length} authorization servers were listed; only the first was walked)`

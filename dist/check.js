@@ -265,10 +265,15 @@ async function runCheck(target, opts) {
  */
 async function runUrlCheck(url, opts, name) {
     const startedAt = Date.now();
+    // The REPORT's copy of the target is redacted (Run 2 synthesis #2):
+    // a credential-bearing URL (user:password@, ?key=…) must not leak
+    // into terminal output or JSON reports through the heading or the
+    // target fields. The functional URL above stays raw — the probe and
+    // the L6 walk need the real thing; only what is rendered is scrubbed.
     const target = {
         command: "",
         args: [],
-        url,
+        url: (0, redact_1.redactUrl)(url),
         ...(name ? { name } : {}),
     };
     const want = (layer) => !opts.only || opts.only.has(layer);
@@ -300,6 +305,6 @@ async function runUrlCheck(url, opts, name) {
     }
     const green = judgeVerdict(layers, opts.only);
     const elapsedMs = Date.now() - startedAt;
-    const heading = `${name ? `[${name}] ` : "check: "}${url} (${(elapsedMs / 1000).toFixed(1)}s)`;
+    const heading = `${name ? `[${name}] ` : "check: "}${(0, redact_1.redactUrl)(url)} (${(elapsedMs / 1000).toFixed(1)}s)`;
     return { target, heading, layers, green, elapsedMs };
 }

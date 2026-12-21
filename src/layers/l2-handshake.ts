@@ -1,5 +1,6 @@
 import {
   ACCEPTED_PROTOCOL_VERSIONS,
+  LEGACY_PROTOCOL_VERSIONS,
   OFFERED_PROTOCOL_VERSION,
   type CatalogRecheck,
   type HandshakeOutcome,
@@ -49,6 +50,14 @@ export function evaluateL2(
     const prefix =
       `initialize OK — ${outcome.info.name} v${outcome.info.version}, ` +
       `protocol ${outcome.info.protocolVersion}; `;
+    // Legacy revisions are accepted (real hosts accept them), but the
+    // acceptance is disclosed, never silent: the note rides on every
+    // completed-handshake detail so it survives into the report.
+    const legacyNote = LEGACY_PROTOCOL_VERSIONS.includes(
+      outcome.info.protocolVersion,
+    )
+      ? ` Note: legacy protocol revision ${outcome.info.protocolVersion} — accepted; current hosts accept it, prefer 2025-03-26+.`
+      : "";
     // Audit item #7: a catalog that could not be fully read (page cap or
     // a repeating cursor) must not be certified — the layers above judge
     // only the tools they actually saw.
@@ -60,7 +69,8 @@ export function evaluateL2(
           prefix +
           `tools/list pagination could not be completed — only the first ` +
           `${outcome.toolCount} tool(s) across ${outcome.pages ?? "?"} page(s) ` +
-          `were read, and plugpass will not certify a catalog it could not finish reading`,
+          `were read, and plugpass will not certify a catalog it could not finish reading` +
+          legacyNote,
       };
     }
     // FG-2: a catalog that changed between two lists in the same
@@ -79,7 +89,8 @@ export function evaluateL2(
           `tools/list catalog changed between two lists in the same session ` +
           `without a notifications/tools/list_changed notification (${recheckSummary(recheck)}) — ` +
           `hosts that cache the first catalog and hosts that re-list see different servers, ` +
-          `and plugpass will not certify a catalog that silently changes`,
+          `and plugpass will not certify a catalog that silently changes` +
+          legacyNote,
       };
     }
     let recheckNote = "";
@@ -101,7 +112,8 @@ export function evaluateL2(
             (outcome.pages && outcome.pages > 1
               ? ` (across ${outcome.pages} pages)`
               : "")) +
-        recheckNote,
+        recheckNote +
+        legacyNote,
     };
   }
 

@@ -2,6 +2,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.runProfiles = runProfiles;
 const adapter_1 = require("../adapter");
+const redact_1 = require("../redact");
 const session_1 = require("../session");
 function isRecord(v) {
     return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -159,7 +160,10 @@ async function replayProfile(session, target, profile, opts) {
             rule: "launch",
             severity: "fail",
             message: `server exited during launch (${describeExit(exit?.code ?? null, exit?.signal ?? null)})` +
-                (stderrFirst ? `. stderr: ${JSON.stringify(stderrFirst)}` : ""),
+                // Server stderr is quoted as evidence — scrub credential
+                // shapes first (Run 2 synthesis #7; check.ts already redacts
+                // the same line for the main report, the replay did not).
+                (stderrFirst ? `. stderr: ${JSON.stringify((0, redact_1.redactSecrets)(stderrFirst))}` : ""),
         });
         return buildResult(profile, findings);
     }
@@ -210,7 +214,10 @@ async function replayProfile(session, target, profile, opts) {
     const badLines = session.lines.filter((line) => !line.jsonRpc);
     if (badLines.length > 0) {
         const firstRaw = badLines[0].raw;
-        const first = firstRaw.length > 120 ? firstRaw.slice(0, 120) + "…" : firstRaw;
+        const firstSliced = firstRaw.length > 120 ? firstRaw.slice(0, 120) + "…" : firstRaw;
+        // The offending stdout line is quoted verbatim in the finding —
+        // redact credential shapes before quoting (synthesis #7).
+        const first = (0, redact_1.redactSecrets)(firstSliced);
         findings.push({
             rule: "stdoutTolerance",
             severity: rules.stdoutTolerance,

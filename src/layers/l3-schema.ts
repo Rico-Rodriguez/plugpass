@@ -220,6 +220,21 @@ function validateSchema(
         }
         seen.add(r);
       }
+      // Run 2 synthesis #6: a required entry that properties never
+      // declares is a contract the model cannot satisfy — it will
+      // invent the argument's shape or omit it and fail at runtime.
+      // Only judged when properties is present to compare against; a
+      // schema that composes its properties elsewhere (allOf, $ref)
+      // is not second-guessed here.
+      if (isRecord(schema.properties)) {
+        for (const r of schema.required as string[]) {
+          if (!(r in schema.properties)) {
+            problems.push(
+              `${path}.required lists ${JSON.stringify(r)} but ${path}.properties does not declare it — a model cannot fill a required argument the schema never describes`,
+            );
+          }
+        }
+      }
     }
   }
   if (schema.items !== undefined) {

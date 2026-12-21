@@ -8,7 +8,7 @@ import { evaluateL5 } from "./layers/l5-profiles";
 import { evaluateL0Url, evaluateL6, probeUrlTarget } from "./layers/l6-auth";
 import type { ModelProvider } from "./models";
 import { runProfiles } from "./profiles/engine";
-import { redactSecrets } from "./redact";
+import { redactSecrets, redactUrl } from "./redact";
 import { Session, OBSERVE_MS, SETTLE_MS } from "./session";
 import {
   ToolError,
@@ -348,10 +348,15 @@ export async function runUrlCheck(
   name?: string,
 ): Promise<ServerReport> {
   const startedAt = Date.now();
+  // The REPORT's copy of the target is redacted (Run 2 synthesis #2):
+  // a credential-bearing URL (user:password@, ?key=…) must not leak
+  // into terminal output or JSON reports through the heading or the
+  // target fields. The functional URL above stays raw — the probe and
+  // the L6 walk need the real thing; only what is rendered is scrubbed.
   const target: ServerTarget = {
     command: "",
     args: [],
-    url,
+    url: redactUrl(url),
     ...(name ? { name } : {}),
   };
   const want = (layer: LayerId): boolean => !opts.only || opts.only.has(layer);
@@ -392,6 +397,6 @@ export async function runUrlCheck(
 
   const green = judgeVerdict(layers, opts.only);
   const elapsedMs = Date.now() - startedAt;
-  const heading = `${name ? `[${name}] ` : "check: "}${url} (${(elapsedMs / 1000).toFixed(1)}s)`;
+  const heading = `${name ? `[${name}] ` : "check: "}${redactUrl(url)} (${(elapsedMs / 1000).toFixed(1)}s)`;
   return { target, heading, layers, green, elapsedMs };
 }

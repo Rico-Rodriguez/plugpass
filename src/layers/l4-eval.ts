@@ -242,12 +242,23 @@ async function runHappyPath(
       reason: `the model never called this tool in ${result.turnsUsed} turn(s) — ${shown} gives a model nothing to act on`,
     };
   }
-  const success = mine.find((c) => c.outcome.status === "ok" && !c.outcome.isError);
-  if (success) {
+  const successIndex = mine.findIndex(
+    (c) => c.outcome.status === "ok" && !c.outcome.isError,
+  );
+  if (successIndex >= 0) {
+    // Run 2 synthesis #4: every call before the first success failed
+    // by construction (an earlier success would have been found
+    // first). A verdict that hides those attempts makes a flaky tool
+    // look clean — the detail must say the success was a retry.
+    const priorAttempts = successIndex;
     return {
       verdict: "called-ok",
       verdictText: "called OK",
-      reason: "the model called it and the server returned a result, not an error",
+      reason:
+        "the model called it and the server returned a result, not an error" +
+        (priorAttempts > 0
+          ? ` — note: ${priorAttempts} earlier attempt(s) for this tool failed before the successful call`
+          : ""),
     };
   }
   const answered = mine.find((c) => outcomeAnswered(c.outcome));
@@ -467,7 +478,28 @@ export async function evaluateL4(
         continue;
       }
       const transcript: TranscriptEvent[] = [];
-      const happy = await runHappyPath(tool, neutral, adapter, opts, transcript, budget);
+      // Run 2 synthesis #3: the destructiveHint guard used to cover
+      // only the error probe — the happy path still executed a
+      // destructive tool against the live server whenever the model
+      // chose to call it. A destructive tool is now skipped on BOTH
+      // paths: counted as skipped, never called.
+      const destructive = tool.annotations?.destructiveHint === true;
+      const happy = destructive
+        ? {
+            verdict: "skipped-destructive" as const,
+            verdictText: "not called — destructive tool skipped",
+            reason:
+              "the tool is annotated destructiveHint — plugpass does not execute destructive tools during the eval, so it was skipped, not called",
+          }
+        : await runHappyPath(tool, neutral, adapter, opts, transcript, budget);
+      if (destructive) {
+        transcript.push({
+          kind: "task",
+          text:
+            `evaluation skipped for "${tool.name}": the tool is annotated destructiveHint, ` +
+            "and plugpass does not execute destructive tools during the eval",
+        });
+      }
       const probe = await runErrorProbe(tool, neutral, adapter, opts, transcript, budget);
       transcript.push({
         kind: "verdict",
@@ -518,7 +550,7 @@ export async function evaluateL4(
 
   const failing = evalTools.filter(
     (t) =>
-      t.verdict !== "called-ok" ||
+      (t.verdict !== "called-ok" && t.verdict !== "skipped-destructive") ||
       t.probeVerdict === "unrecoverable" ||
       // Audit item #11: a server that ACCEPTS the deliberately bad call
       // has no input validation — that is a failure, not a neutral note.
@@ -533,12 +565,19 @@ export async function evaluateL4(
       : "";
 
   if (failing.length === 0) {
+    const skippedDestructive = evalTools.filter(
+      (t) => t.verdict === "skipped-destructive",
+    ).length;
+    const skippedNote =
+      skippedDestructive > 0
+        ? `; ${skippedDestructive} destructive tool(s) were skipped, not executed`
+        : "";
     return {
       ...base,
       ok: true,
       detail:
         `${evalTools.length} tool(s) evaluated with ${data.provider}/${data.model}${capNote} — ` +
-        `every tool was called OK and every error probe recovered or was legitimately skipped:\n${lines.join("\n")}`,
+        `every tool was called OK and every error probe recovered or was legitimately skipped${skippedNote}:\n${lines.join("\n")}`,
       eval: data,
     };
   }

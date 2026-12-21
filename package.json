@@ -28,5 +28,5 @@
     "test": "npm run build && node --test test/*.test.js"
   },
   "type": "commonjs",
-  "version": "0.1.2"
+  "version": "0.1.3"
 }

@@ -1,7 +1,8 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.McpAdapter = exports.MAX_RESULT_TEXT = exports.MAX_TOOL_PAGES = exports.ACCEPTED_PROTOCOL_VERSIONS = exports.OFFERED_PROTOCOL_VERSION = void 0;
+exports.McpAdapter = exports.MAX_RESULT_TEXT = exports.MAX_TOOL_PAGES = exports.LEGACY_PROTOCOL_VERSIONS = exports.ACCEPTED_PROTOCOL_VERSIONS = exports.OFFERED_PROTOCOL_VERSION = void 0;
 const jsonrpc_1 = require("./jsonrpc");
+const redact_1 = require("../redact");
 const types_1 = require("../types");
 /**
  * The adapter is the only module that speaks raw MCP protocol. Everything
@@ -15,19 +16,51 @@ exports.ACCEPTED_PROTOCOL_VERSIONS = [
     "2025-11-25",
     "2025-06-18",
     "2025-03-26",
+    "2024-11-05",
 ];
+/**
+ * Accepted, but disclosed as legacy in the report: 2024-11-05 is the
+ * original MCP revision. Real hosts still accept it and widely deployed
+ * servers (the reference GitHub/Puppeteer/database servers among them)
+ * still negotiate it, so failing L2 over it was a false FAIL — but a
+ * report must SAY the server is on the legacy revision rather than
+ * silently treating it as current (owner decision, Dec 20 2026).
+ */
+exports.LEGACY_PROTOCOL_VERSIONS = ["2024-11-05"];
 /** Hard cap on tools/list pages followed in one handshake (audit item #7). */
 exports.MAX_TOOL_PAGES = 50;
 function isRecord(v) {
     return typeof v === "object" && v !== null && !Array.isArray(v);
 }
+/**
+ * JSON.stringify with object keys sorted at every depth, so two
+ * structurally identical values stringify identically regardless of
+ * the key order the server happened to serialize them in.
+ */
+function canonicalStringify(value) {
+    if (Array.isArray(value)) {
+        return `[${value.map((v) => canonicalStringify(v)).join(",")}]`;
+    }
+    if (isRecord(value)) {
+        const keys = Object.keys(value).sort();
+        return `{${keys
+            .map((k) => `${JSON.stringify(k)}:${canonicalStringify(value[k])}`)
+            .join(",")}}`;
+    }
+    return JSON.stringify(value) ?? "null";
+}
 function describeError(error) {
+    // A server's error text is evidence that lands in L2/L5 details and
+    // L4 transcripts; a server echoing credential-shaped material in an
+    // error must not leak it into reports (Run 2 synthesis #7 — every
+    // describeError consumer inherits the redaction from here).
     if (typeof error === "object" && error !== null) {
         const message = error.message;
-        if (typeof message === "string" && message.length > 0)
-            return message;
+        if (typeof message === "string" && message.length > 0) {
+            return (0, redact_1.redactSecrets)(message);
+        }
     }
-    return (0, jsonrpc_1.truncate)(JSON.stringify(error) ?? String(error));
+    return (0, redact_1.redactSecrets)((0, jsonrpc_1.truncate)(JSON.stringify(error) ?? String(error)));
 }
 /**
  * How much of a tool result the model (and the transcript) gets to see.
@@ -137,15 +170,37 @@ class McpAdapter {
             return { ...base, listChangedNotified: this.toolsListChangedNotified, error };
         }
         const keyOf = (t) => typeof t?.name === "string" && t.name.trim() ? t.name : "(unnamed tool)";
-        const firstByName = new Map();
-        for (const t of first)
-            firstByName.set(keyOf(t), JSON.stringify(t));
-        const secondByName = new Map();
-        for (const t of second.tools)
-            secondByName.set(keyOf(t), JSON.stringify(t));
+        // Run 2 synthesis #5: the comparison used to key a Map by tool
+        // name with a raw JSON.stringify value — two defects. Key ORDER
+        // in a re-serialized schema read as a change (false positive),
+        // and two tools sharing a name overwrote each other, so a change
+        // to a shadowed duplicate was invisible (false negative). Now:
+        // canonical stringify (object keys sorted, recursively) grouped
+        // by name into MULTISETS — duplicates are compared as a set of
+        // definitions, never collapsed into one another.
+        const groupByName = (tools) => {
+            const out = new Map();
+            for (const t of tools) {
+                const key = keyOf(t);
+                const list = out.get(key) ?? [];
+                list.push(canonicalStringify(t));
+                out.set(key, list);
+            }
+            for (const list of out.values())
+                list.sort();
+            return out;
+        };
+        const firstByName = groupByName(first);
+        const secondByName = groupByName(second.tools);
         const added = [...secondByName.keys()].filter((n) => !firstByName.has(n));
         const removed = [...firstByName.keys()].filter((n) => !secondByName.has(n));
-        const changedTools = [...secondByName.keys()].filter((n) => firstByName.has(n) && firstByName.get(n) !== secondByName.get(n));
+        const changedTools = [...secondByName.keys()].filter((n) => {
+            const a = firstByName.get(n);
+            const b = secondByName.get(n);
+            return (a !== undefined &&
+                b !== undefined &&
+                (a.length !== b.length || a.some((v, i) => v !== b[i])));
+        });
         return {
             changed: added.length > 0 || removed.length > 0 || changedTools.length > 0,
             listChangedNotified: this.toolsListChangedNotified,

@@ -848,11 +848,17 @@ test("audit #23: the error probe never fires at a destructiveHint tool", async (
   );
   const l4 = report.layers.find((l) => l.layer === "L4");
   const tool = l4.eval.tools[0];
-  assert.equal(tool.verdict, "called-ok");
   assert.equal(tool.probeVerdict, "not-probed");
   assert.match(tool.probeDetail, /destructiveHint/);
-  const calls = fs.readFileSync(callsFile, "utf8").trim().split("\n");
-  assert.equal(calls.length, 1, "only the happy-path call may reach a destructive tool");
+  // Run 2 synthesis #3 extended this guard to the happy path: the
+  // verdict is now skipped-destructive and NO call reaches the server
+  // (the calls file is never even created). The dedicated fix-3 test
+  // lives in plugpass-m9.test.js.
+  assert.equal(tool.verdict, "skipped-destructive");
+  const calls = fs.existsSync(callsFile)
+    ? fs.readFileSync(callsFile, "utf8").trim().split("\n").filter(Boolean)
+    : [];
+  assert.equal(calls.length, 0, "no call may reach a destructive tool during the eval");
 });
 
 // ------------------------------------------------------ audit item #24 ---

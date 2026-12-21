@@ -1,8 +1,45 @@
 "use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.Session = exports.OBSERVE_MS = exports.SETTLE_MS = void 0;
 exports.buildChildEnv = buildChildEnv;
+exports.quoteCmdArg = quoteCmdArg;
+exports.resolveSpawnPlan = resolveSpawnPlan;
 const node_child_process_1 = require("node:child_process");
+const fs = __importStar(require("node:fs"));
+const path = __importStar(require("node:path"));
 const jsonrpc_1 = require("./adapter/jsonrpc");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /** How long a process must survive at spawn before we proceed to drive it. */
@@ -77,6 +114,147 @@ function buildChildEnv(target) {
         env[key] = value;
     }
     return env;
+}
+/**
+ * Quote one argument for a cmd.exe `/d /s /c "..."` command line.
+ * Arguments with no cmd/C-runtime special characters pass through bare;
+ * everything else is double-quoted with embedded quotes backslash-escaped
+ * and trailing backslashes doubled (the MSVC argv rules cmd.exe follows).
+ */
+function quoteCmdArg(arg) {
+    if (arg.length > 0 && !/[\s"&|<>^%(),;=]/.test(arg))
+        return arg;
+    let out = '"';
+    let backslashes = 0;
+    for (const ch of arg) {
+        if (ch === "\\") {
+            backslashes++;
+            continue;
+        }
+        if (ch === '"') {
+            out += "\\".repeat(backslashes * 2 + 1) + '"';
+            backslashes = 0;
+            continue;
+        }
+        out += "\\".repeat(backslashes) + ch;
+        backslashes = 0;
+    }
+    out += "\\".repeat(backslashes * 2) + '"';
+    return out;
+}
+/**
+ * Well-known npm-family shims whose .cmd file is only a launcher for a
+ * JavaScript entry point that lives at a fixed path relative to the shim.
+ * Spawning node.exe on that entry directly is exact, needs no shell, and
+ * sidesteps both Windows spawn failures (ENOENT for the bare name,
+ * EINVAL for the .cmd under CVE-2024-27980).
+ */
+const JS_SHIM_ENTRIES = {
+    npx: "node_modules/npm/bin/npx-cli.js",
+    npm: "node_modules/npm/bin/npm-cli.js",
+    corepack: "node_modules/corepack/dist/corepack.js",
+    pnpm: "node_modules/pnpm/bin/pnpm.cjs",
+    yarn: "node_modules/yarn/bin/yarn.js",
+};
+function tryJsShim(shimPath, args, fileExists) {
+    const base = path.win32
+        .basename(shimPath)
+        .replace(/\.(cmd|bat)$/i, "")
+        .toLowerCase();
+    const rel = JS_SHIM_ENTRIES[base];
+    if (!rel)
+        return null;
+    const dir = path.win32.dirname(shimPath);
+    const entry = path.win32.join(dir, ...rel.split("/"));
+    if (!fileExists(entry))
+        return null;
+    const siblingNode = path.win32.join(dir, "node.exe");
+    return {
+        command: fileExists(siblingNode) ? siblingNode : "node.exe",
+        args: [entry, ...args],
+        resolvedVia: `${base}.cmd -> node ${rel}`,
+    };
+}
+function cmdFallback(shimPath, args, env) {
+    const comSpec = env.ComSpec || env.COMSPEC || "cmd.exe";
+    const line = [shimPath, ...args].map(quoteCmdArg).join(" ");
+    return {
+        command: comSpec,
+        // /d /s /c with the whole line as ONE verbatim argument: the outer
+        // quotes are part of the protocol, and windowsVerbatimArguments
+        // stops Node from re-quoting them away.
+        args: ["/d", "/s", "/c", `"${line}"`],
+        windowsVerbatimArguments: true,
+        resolvedVia: "cmd.exe /c (.cmd shim)",
+    };
+}
+/**
+ * Resolve how to spawn a command on the current platform.
+ *
+ * POSIX: returned unchanged — spawn finds executables via PATH itself.
+ *
+ * Windows (the 0.1.4 fix): Node's spawn with shell:false cannot launch
+ * the .cmd shims Windows uses for npx/npm and most globally installed
+ * CLIs — the bare name fails ENOENT and the .cmd path fails EINVAL
+ * (CVE-2024-27980 hardening). So on win32 the command is resolved
+ * through PATH + PATHEXT the way cmd.exe would:
+ *   - a real .exe/.com is spawned directly by full path;
+ *   - a known JS shim (npx, npm, ...) is spawned as node.exe on its
+ *     real JS entry point — no shell anywhere;
+ *   - any other .cmd/.bat goes through cmd.exe /d /s /c with every
+ *     argument quoted (windowsVerbatimArguments), which is the
+ *     documented way to run a batch file from Node;
+ *   - an unresolvable command is returned unchanged, so spawn reports
+ *     the genuine ENOENT and L0 names it, exactly as before.
+ */
+function resolveSpawnPlan(command, args, deps = {}) {
+    const platform = deps.platform ?? process.platform;
+    if (platform !== "win32")
+        return { command, args };
+    const env = deps.env ?? process.env;
+    const fileExists = deps.fileExists ?? ((p) => fs.existsSync(p));
+    const pathext = (env.PATHEXT || ".COM;.EXE;.BAT;.CMD")
+        .split(";")
+        .map((e) => e.trim().toLowerCase())
+        .filter(Boolean);
+    const hasPathSep = /[\\/]/.test(command) || /^[a-zA-Z]:/.test(command);
+    const explicitExt = /\.[a-z0-9]+$/i.test(path.win32.basename(command));
+    const candidatesFor = (base) => {
+        if (explicitExt)
+            return [base];
+        return pathext.map((ext) => base + ext);
+    };
+    const bases = [];
+    if (hasPathSep) {
+        bases.push(command);
+    }
+    else {
+        const pathEnv = Object.entries(env).find(([k]) => k.toLowerCase() === "path")?.[1] ??
+            "";
+        for (const dir of pathEnv.split(";")) {
+            if (dir.trim())
+                bases.push(path.win32.join(dir, command));
+        }
+        // Also try the bare name last, so a relative shim still resolves.
+        bases.push(command);
+    }
+    for (const base of bases) {
+        for (const candidate of candidatesFor(base)) {
+            if (!fileExists(candidate))
+                continue;
+            const ext = path.win32.extname(candidate).toLowerCase();
+            if (ext === ".exe" || ext === ".com") {
+                return { command: candidate, args };
+            }
+            if (ext === ".cmd" || ext === ".bat") {
+                return (tryJsShim(candidate, args, fileExists) ??
+                    cmdFallback(candidate, args, env));
+            }
+            // An extensionless or other file found on PATH: let spawn try it.
+            return { command: candidate, args };
+        }
+    }
+    return { command, args };
 }
 /**
  * A spawned MCP server process and its byte plumbing.
@@ -154,10 +332,17 @@ class Session {
         child.on("close", () => this.resolveClose());
     }
     static start(target) {
-        const child = (0, node_child_process_1.spawn)(target.command, target.args, {
+        const childEnv = buildChildEnv(target);
+        const plan = resolveSpawnPlan(target.command, target.args, {
+            env: childEnv,
+        });
+        const child = (0, node_child_process_1.spawn)(plan.command, plan.args, {
             stdio: ["pipe", "pipe", "pipe"],
-            env: buildChildEnv(target),
+            env: childEnv,
             shell: false,
+            ...(plan.windowsVerbatimArguments
+                ? { windowsVerbatimArguments: true }
+                : {}),
             ...(target.cwd ? { cwd: target.cwd } : {}),
             // POSIX: make the child a process-group leader so dispose() can
             // signal the whole tree — `npx` spawns the real server as a

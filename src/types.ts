@@ -1,6 +1,6 @@
 /** Shared types for Plugpass. */
 
-export const PLUGPASS_VERSION = "0.1.3";
+export const PLUGPASS_VERSION = "0.1.4";
 
 /** A server to check: a command a host would spawn, plus optional config name. */
 export interface ServerTarget {

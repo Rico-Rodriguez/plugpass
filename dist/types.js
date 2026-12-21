@@ -2,7 +2,7 @@
 /** Shared types for Plugpass. */
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ToolError = exports.PLUGPASS_VERSION = void 0;
-exports.PLUGPASS_VERSION = "0.1.3";
+exports.PLUGPASS_VERSION = "0.1.4";
 /**
  * A condition that means the check itself could not be run (bad arguments,
  * missing/invalid config, command not found). Maps to exit code 2.

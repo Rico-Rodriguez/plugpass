@@ -250,11 +250,29 @@ function validateSchema(schema, path, problems, ctx) {
         problems.push(`${path}.additionalProperties is neither a boolean nor a schema`);
     }
 }
-function checkParams(toolName, schema, path, findings) {
+function checkParams(toolName, schema, path, findings, root, refChain = new Set()) {
     if (!isRecord(schema.properties))
         return;
     for (const [param, rawSub] of Object.entries(schema.properties)) {
-        const sub = isRecord(rawSub) ? rawSub : {};
+        const raw = isRecord(rawSub) ? rawSub : {};
+        // 0.1.5 audit F11: a parameter whose schema is composed via $ref
+        // used to be judged as an undescribed parameter even when the
+        // referenced definition carries the description (false positive),
+        // and the referenced definition's own properties were never
+        // walked (false negative). Resolve local refs — the referenced
+        // schema supplies what the referring one omits; the referring
+        // one's own keys win. Cycles are cut by refChain.
+        let sub = raw;
+        let chain = refChain;
+        if (typeof raw.$ref === "string" &&
+            raw.$ref.startsWith("#") &&
+            !refChain.has(raw.$ref)) {
+            const target = resolvePointer(root, raw.$ref.slice(1));
+            if (isRecord(target)) {
+                sub = { ...target, ...raw };
+                chain = new Set([...refChain, raw.$ref]);
+            }
+        }
         const described = hasDescription(sub.description);
         const paramPath = path ? `${path}.${param}` : param;
         if (!described) {
@@ -286,10 +304,10 @@ function checkParams(toolName, schema, path, findings) {
         }
         // Recurse into nested object properties.
         if (isRecord(sub.properties)) {
-            checkParams(toolName, sub, paramPath, findings);
+            checkParams(toolName, sub, paramPath, findings, root, chain);
         }
         if (isRecord(sub.items) && isRecord(sub.items.properties)) {
-            checkParams(toolName, sub.items, `${paramPath}[]`, findings);
+            checkParams(toolName, sub.items, `${paramPath}[]`, findings, root, chain);
         }
     }
 }
@@ -362,7 +380,7 @@ function evaluateL3(tools) {
                 message: `tool "${toolName}" has an invalid JSON Schema (${problem}) — strict hosts may drop the tool and the model will never see it`,
             });
         }
-        checkParams(toolName, schema, "", findings);
+        checkParams(toolName, schema, "", findings, schema);
         // Audit item #24: depth counts nesting BELOW the root schema — the
         // root itself is the arguments object, not a level of nesting.
         const depth = schemaDepth(schema) - 1;

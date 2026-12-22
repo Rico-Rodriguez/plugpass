@@ -299,11 +299,21 @@ function evaluateL0Url(url, probe) {
                 "the endpoint is up and demands auth; L6 walks its discovery chain",
         };
     }
-    if (probe.mcpInitialize) {
+    if (probeProvedMcp(probe)) {
         return {
             ...base,
             ok: true,
             detail: `endpoint responded — HTTP ${probe.status} in ${probe.elapsedMs}ms with a valid MCP initialize result${redirectNote(probe)}`,
+        };
+    }
+    if (probe.mcpInitialize) {
+        // 0.1.5 audit H14: initialize-shaped body, error status.
+        return {
+            ...base,
+            ok: false,
+            detail: `endpoint answered HTTP ${probe.status} in ${probe.elapsedMs}ms with a body shaped like an MCP initialize result — ` +
+                `an error status is not proof of an MCP server (an outage page or a proxy error can carry any body), ` +
+                `so plugpass does not certify it${redirectNote(probe)}`,
         };
     }
     return {
@@ -430,6 +440,37 @@ function parseHttpUrl(value) {
         return null;
     }
 }
+function isLoopbackHost(hostname) {
+    const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    return h === "localhost" || h === "::1" || h === "127.0.0.1" || h.endsWith(".localhost");
+}
+/**
+ * A URL an auth chain may rely on (0.1.5 audit H17): https, or http
+ * only on a loopback host. Plain-http issuers and endpoints used to
+ * pass — an authorization chain that sends users and tokens over
+ * cleartext http to a remote host is not a chain a host should
+ * trust. Loopback http stays usable: local development servers are
+ * a normal L6 target, and loopback traffic never leaves the machine.
+ */
+function isSecureAuthUrl(value) {
+    const u = parseHttpUrl(value);
+    if (!u)
+        return false;
+    return u.protocol === "https:" || isLoopbackHost(u.hostname);
+}
+/**
+ * Did the probe PROVE the endpoint speaks MCP (0.1.5 audit H14)?
+ * An initialize-shaped body behind an error status (a 503 outage
+ * page echoing a canned payload, a proxy error with a JSON body) is
+ * not proof — only a 2xx answer carrying a valid initialize result
+ * is.
+ */
+function probeProvedMcp(probe) {
+    return (probe.mcpInitialize === true &&
+        probe.status !== undefined &&
+        probe.status >= 200 &&
+        probe.status < 300);
+}
 const STEP1 = "protected-resource metadata";
 const STEP2 = "authorization-server metadata";
 const STEP3 = "issuer consistency";
@@ -507,12 +548,22 @@ async function evaluateL6(url, probe, timeoutMs) {
         // The metadata must name the resource it was fetched for
         // (RFC 9728 §3.3): metadata issued for a different resource is a
         // token-confusion vector, and hosts must refuse it (audit #10).
-        if ("resource" in doc &&
-            (typeof doc.resource !== "string" || doc.resource !== url)) {
+        // 0.1.5 audit H17: a MISSING resource identifier used to pass
+        // with a note — RFC 9728 makes `resource` REQUIRED, so absent is
+        // a rejection too. 0.1.5 audit F8: the comparison accepts the
+        // probe's final URL as well as the typed target — when the
+        // endpoint redirects to its canonical URL, the metadata naming
+        // THAT URL is naming the right resource.
+        const resourceOk = typeof doc.resource === "string" &&
+            (doc.resource === url ||
+                (probe.finalUrl !== undefined && doc.resource === probe.finalUrl));
+        if (!resourceOk) {
             firstRejection ??= {
                 url: candidate,
-                detail: `metadata at ${(0, redact_1.redactUrl)(candidate)} names resource ${JSON.stringify(doc.resource)}, but the target is ${(0, redact_1.redactUrl)(url)} — ` +
-                    "metadata issued for a different resource must be refused (RFC 9728 §3.3), so the chain ends here",
+                detail: "resource" in doc
+                    ? `metadata at ${(0, redact_1.redactUrl)(candidate)} names resource ${JSON.stringify(doc.resource)}, but the target is ${(0, redact_1.redactUrl)(url)} — ` +
+                        "metadata issued for a different resource must be refused (RFC 9728 §3.3), so the chain ends here"
+                    : `metadata at ${(0, redact_1.redactUrl)(candidate)} declares no "resource" identifier — RFC 9728 requires the metadata to name the resource it was issued for, so the chain ends here`,
             };
             continue;
         }
@@ -520,11 +571,11 @@ async function evaluateL6(url, probe, timeoutMs) {
         const docBadEntry = Array.isArray(docServers)
             ? docServers.findIndex((s) => typeof s !== "string" ||
                 s.trim().length === 0 ||
-                !parseHttpUrl(s))
+                !isSecureAuthUrl(s))
             : -1;
         if (!Array.isArray(docServers) || docServers.length === 0 || docBadEntry >= 0) {
             const why = Array.isArray(docServers) && docServers.length > 0 && docBadEntry >= 0
-                ? `entry ${docBadEntry + 1} (${JSON.stringify(docServers[docBadEntry])}) is not a usable http(s) URL`
+                ? `entry ${docBadEntry + 1} (${JSON.stringify(docServers[docBadEntry])}) is not a usable auth URL (https, or http on loopback only)`
                 : "it has no usable \"authorization_servers\" list";
             firstRejection ??= {
                 url: candidate,
@@ -563,7 +614,7 @@ async function evaluateL6(url, probe, timeoutMs) {
             });
             return layerFromSteps(url, steps, { outcome: "chain-failed", steps });
         }
-        if (probe.mcpInitialize) {
+        if (probeProvedMcp(probe)) {
             steps.push({
                 step: 1,
                 name: STEP1,
@@ -586,11 +637,8 @@ async function evaluateL6(url, probe, timeoutMs) {
         return layerFromSteps(url, steps, { outcome: "chain-failed", steps });
     }
     // The accepted metadata already passed both identity checks in the
-    // candidate loop above (resource match when declared, and a usable
+    // candidate loop above (resource match, and a usable
     // authorization_servers list) — what remains is reading the values.
-    const resourceNote = "resource" in metadata
-        ? ""
-        : " (note: the metadata declares no \"resource\" identifier)";
     const servers = metadata.authorization_servers;
     const authorizationServer = servers[0];
     const multiServerNote = servers.length > 1
@@ -600,7 +648,7 @@ async function evaluateL6(url, probe, timeoutMs) {
         step: 1,
         name: STEP1,
         ok: true,
-        detail: `found at ${(0, redact_1.redactUrl)(metadataUrl)}${metadataRedirect} — authorization server: ${(0, redact_1.redactUrl)(authorizationServer)}${resourceNote}${multiServerNote}`,
+        detail: `found at ${(0, redact_1.redactUrl)(metadataUrl)}${metadataRedirect} — authorization server: ${(0, redact_1.redactUrl)(authorizationServer)}${multiServerNote}`,
         url: metadataUrl,
     });
     // ---- Step 2: authorization-server metadata (RFC 8414 / OIDC) ---------
@@ -651,15 +699,15 @@ async function evaluateL6(url, probe, timeoutMs) {
         asMetadata[f].trim().length === 0);
     const malformed = REQUIRED_FIELDS.filter((f) => typeof asMetadata[f] === "string" &&
         asMetadata[f].trim().length > 0 &&
-        !parseHttpUrl(asMetadata[f]));
+        !isSecureAuthUrl(asMetadata[f]));
     if (typeof asMetadata.registration_endpoint === "string" &&
-        !parseHttpUrl(asMetadata.registration_endpoint)) {
+        !isSecureAuthUrl(asMetadata.registration_endpoint)) {
         malformed.push("registration_endpoint");
     }
     if (missing.length > 0 || malformed.length > 0) {
         const problems = [
             ...missing.map((f) => `${f} missing or blank`),
-            ...malformed.map((f) => `${f} is not a usable URL`),
+            ...malformed.map((f) => `${f} is not a usable URL (https required; http only on loopback)`),
         ];
         steps.push({
             step: 2,

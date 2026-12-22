@@ -356,6 +356,26 @@ function parseCheckArgs(args) {
             ...(maxTools !== undefined ? { maxTools } : {}),
         }
         : undefined;
+    // 0.1.5 audit H19: when a base URL routes the openai provider, the
+    // tool catalog, tool results and the OPENAI_API_KEY all go to that
+    // endpoint. That is the feature (OpenAI-compatible providers), but
+    // when the URL came from the OPENAI_BASE_URL environment variable
+    // it may have been set for another tool entirely — name the
+    // destination and its source instead of sending silently.
+    let evalEndpointNote;
+    if (evalEnabled && resolvedBaseUrl !== undefined && evalProviderId === "openai") {
+        let host = resolvedBaseUrl;
+        try {
+            host = new URL(resolvedBaseUrl).host;
+        }
+        catch {
+            /* parseBaseUrl already validated it */
+        }
+        const source = evalBaseUrl !== undefined ? "--eval-base-url" : "the OPENAI_BASE_URL environment variable";
+        evalEndpointNote =
+            `note: the eval sends the tool catalog, tool results and the OPENAI_API_KEY to ${host} ` +
+                `(OpenAI-compatible endpoint from ${source})`;
+    }
     return {
         configPath,
         timeoutMs,
@@ -363,6 +383,7 @@ function parseCheckArgs(args) {
         json,
         evalOpts,
         profiles,
+        evalEndpointNote,
         url,
         target: url === undefined && commandParts.length > 0
             ? { command: commandParts[0], args: commandParts.slice(1) }
@@ -396,6 +417,9 @@ async function main() {
             return 2;
         }
         throw err;
+    }
+    if (parsed.evalEndpointNote) {
+        console.error(`plugpass: ${parsed.evalEndpointNote}`);
     }
     try {
         if (parsed.configPath) {

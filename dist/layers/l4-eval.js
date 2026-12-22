@@ -31,6 +31,12 @@ function isRecord(v) {
 function toNeutralTools(tools) {
     const out = [];
     for (const raw of tools) {
+        // A tools/list entry can be a literal null (the null-tool zoo
+        // animal) — L3 judges it as a broken entry; here it is simply
+        // not a callable tool. Accessing .name on it used to throw and
+        // take the whole eval down (0.1.5 audit — null tool abort).
+        if (!isRecord(raw))
+            continue;
         if (typeof raw.name !== "string" || raw.name.length === 0)
             continue;
         const annotations = isRecord(raw.annotations)
@@ -202,8 +208,18 @@ async function runHappyPath(tool, allTools, adapter, opts, transcript, budget) {
         reason: `the model's call never got an answer — ${describeCallFailure(mine[0].outcome)}`,
     };
 }
-/** Construct deliberately bad arguments for the error probe, or null. */
-function makeBadArgs(tool) {
+/**
+ * Construct deliberately bad arguments for the error probe, or null.
+ *
+ * Two forms exist, and they are not equally safe (0.1.5 audit H12):
+ * omitting required arguments is rejected by any validating server
+ * BEFORE the handler runs, so it can probe any tool; a wrong-type
+ * value rides a fully-formed call that a non-validating server may
+ * execute for real, so it is only fired when the caller allows it —
+ * the probe allows it only for tools the server itself annotates
+ * non-destructive.
+ */
+function makeBadArgs(tool, allowWrongType) {
     const schema = tool.inputSchema;
     const required = Array.isArray(schema.required)
         ? schema.required.filter((r) => typeof r === "string")
@@ -214,6 +230,8 @@ function makeBadArgs(tool) {
             note: `omitted the required argument(s): ${required.join(", ")}`,
         };
     }
+    if (!allowWrongType)
+        return null;
     const props = isRecord(schema.properties) ? schema.properties : {};
     // Craft the wrong-type value AGAINST the property's declared type:
     // putting an object into an object-typed property is schema-valid,
@@ -274,8 +292,26 @@ async function runErrorProbe(tool, allTools, adapter, opts, transcript, budget) 
             detail: "the tool is annotated destructiveHint — plugpass does not fire deliberately bad calls at destructive tools",
         };
     }
-    const bad = makeBadArgs(tool);
+    // 0.1.5 audit H12: annotations are optional and self-declared, and
+    // the old probe trusted their ABSENCE. The conservative split: the
+    // omitted-required-arguments probe fires at any non-destructive
+    // tool (a validating server rejects it before the handler runs),
+    // but the wrong-type probe — a fully-formed call a non-validating
+    // server may execute for real — fires only at a tool the server
+    // annotates non-destructive (destructiveHint: false or
+    // readOnlyHint: true). An unannotated tool whose only probe would
+    // be the wrong-type form is not probed, and the report says why.
+    const annotatedNonDestructive = tool.annotations?.destructiveHint === false ||
+        tool.annotations?.readOnlyHint === true;
+    const bad = makeBadArgs(tool, annotatedNonDestructive);
     if (!bad) {
+        if (!annotatedNonDestructive && makeBadArgs(tool, true)) {
+            return {
+                verdict: "not-probed",
+                text: "error probe skipped",
+                detail: "the tool declares no annotations, so plugpass cannot tell whether it is destructive — the only available probe is a wrong-type call that a non-validating server might execute for real, and plugpass does not fire it at unannotated tools (annotate destructiveHint/readOnlyHint to opt in)",
+            };
+        }
         return {
             verdict: "not-probed",
             text: "error probe skipped",
@@ -389,13 +425,28 @@ async function evaluateL4(tools, adapter, opts) {
             // chose to call it. A destructive tool is now skipped on BOTH
             // paths: counted as skipped, never called.
             const destructive = tool.annotations?.destructiveHint === true;
-            const happy = destructive
+            let happy = destructive
                 ? {
                     verdict: "skipped-destructive",
                     verdictText: "not called — destructive tool skipped",
                     reason: "the tool is annotated destructiveHint — plugpass does not execute destructive tools during the eval, so it was skipped, not called",
                 }
                 : await runHappyPath(tool, neutral, adapter, opts, transcript, budget);
+            // 0.1.5 audit (budget misattribution): if the execution budget
+            // ran out DURING this tool's happy path, its failure verdict is
+            // the budget's doing, not the server's — the model was refused
+            // mid-task and "never attempted" / "call failed" would blame
+            // the server for plugpass's own cap. Report it as not
+            // evaluated, like the tools the budget never reached.
+            if (budget.exhausted &&
+                happy.verdict !== "called-ok" &&
+                happy.verdict !== "skipped-destructive") {
+                happy = {
+                    verdict: "not-evaluated",
+                    verdictText: "not evaluated",
+                    reason: "the --max-tools execution budget ran out during this tool's evaluation, so the outcome reflects the budget, not the server",
+                };
+            }
             if (destructive) {
                 transcript.push({
                     kind: "task",
@@ -454,6 +505,33 @@ async function evaluateL4(tools, adapter, opts) {
         // has no input validation — that is a failure, not a neutral note.
         t.probeVerdict === "accepted-bad-input");
     const lines = evalTools.map((t) => `    - ${t.tool}: ${t.verdictText} — ${t.reason} · error probe: ${t.probeText}`);
+    // 0.1.5 audit F4: the eval executes tools for real — the report
+    // names which ones, so a run's side effects are never a surprise
+    // discovered later in a transcript. (Refusals recorded by
+    // makeExecute are not executions; they are filtered by their
+    // "(plugpass …" result prefix.) Unannotated tools that were
+    // executed are called out: annotations are self-declared, and a
+    // tool that declares none may still be destructive — the eval ran
+    // it because --eval is opt-in and executing tools is its purpose,
+    // which the README's eval section states plainly.
+    const executedNames = new Set();
+    for (const t of evalTools) {
+        for (const ev of t.transcript) {
+            if (ev.kind === "tool-call" && !ev.result.startsWith("(plugpass ")) {
+                executedNames.add(ev.name);
+            }
+        }
+    }
+    const unannotatedExecuted = [...executedNames].filter((n) => {
+        const t = neutral.find((x) => x.name === n);
+        return t !== undefined && t.annotations === undefined;
+    });
+    const executedNote = executedNames.size > 0
+        ? ` Tools executed for real during the eval: ${[...executedNames].join(", ")}.` +
+            (unannotatedExecuted.length > 0
+                ? ` Note: ${unannotatedExecuted.join(", ")} declare(s) no annotations, so plugpass cannot tell whether they are destructive — they were executed because the eval is opt-in and executing tools is what it is for.`
+                : "")
+        : " No tool was executed during the eval.";
     const capNote = data.evaluatedCount < data.totalTools
         ? ` (${data.evaluatedCount} of ${data.totalTools} tools, --max-tools)`
         : "";
@@ -466,7 +544,7 @@ async function evaluateL4(tools, adapter, opts) {
             ...base,
             ok: true,
             detail: `${evalTools.length} tool(s) evaluated with ${data.provider}/${data.model}${capNote} — ` +
-                `every tool was called OK and every error probe recovered or was legitimately skipped${skippedNote}:\n${lines.join("\n")}`,
+                `every tool was called OK and every error probe recovered or was legitimately skipped${skippedNote}.${executedNote}\n${lines.join("\n")}`,
             eval: data,
         };
     }
@@ -474,7 +552,7 @@ async function evaluateL4(tools, adapter, opts) {
         ...base,
         ok: false,
         detail: `${evalTools.length} tool(s) evaluated with ${data.provider}/${data.model}${capNote} — ` +
-            `${failing.length} tool(s) failed the eval:\n${lines.join("\n")}`,
+            `${failing.length} tool(s) failed the eval.${executedNote}\n${lines.join("\n")}`,
         eval: data,
     };
 }

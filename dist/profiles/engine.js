@@ -13,18 +13,56 @@ function hasDescription(v) {
 function describeExit(code, signal) {
     return code !== null ? `exit code ${code}` : `signal ${signal ?? "unknown"}`;
 }
+/** Resolve a local JSON Pointer against a root schema (engine-local copy). */
+function resolveLocalPointer(root, pointer) {
+    if (pointer === "")
+        return root;
+    if (!pointer.startsWith("/"))
+        return undefined;
+    let cur = root;
+    for (const rawSeg of pointer.slice(1).split("/")) {
+        const seg = rawSeg.replace(/~1/g, "/").replace(/~0/g, "~");
+        if (Array.isArray(cur)) {
+            const i = Number(seg);
+            if (!Number.isInteger(i) || i < 0 || i >= cur.length)
+                return undefined;
+            cur = cur[i];
+        }
+        else if (isRecord(cur) && seg in cur) {
+            cur = cur[seg];
+        }
+        else {
+            return undefined;
+        }
+    }
+    return cur;
+}
 /** Collect "tool.param(.sub)" paths whose schema property has no description. */
-function collectUndescribedProperties(schema, path, out) {
+function collectUndescribedProperties(schema, path, out, root, refChain = new Set()) {
     if (!isRecord(schema) || !isRecord(schema.properties))
         return;
+    const effectiveRoot = root ?? schema;
     for (const [key, rawSub] of Object.entries(schema.properties)) {
-        const sub = isRecord(rawSub) ? rawSub : {};
+        const raw = isRecord(rawSub) ? rawSub : {};
+        // Same $ref resolution as L3 (0.1.5 audit F11): judge the
+        // referenced definition's description, not the bare pointer.
+        let sub = raw;
+        let chain = refChain;
+        if (typeof raw.$ref === "string" &&
+            raw.$ref.startsWith("#") &&
+            !refChain.has(raw.$ref)) {
+            const target = resolveLocalPointer(effectiveRoot, raw.$ref.slice(1));
+            if (isRecord(target)) {
+                sub = { ...target, ...raw };
+                chain = new Set([...refChain, raw.$ref]);
+            }
+        }
         const p = path ? `${path}.${key}` : key;
         if (!hasDescription(sub.description))
             out.push(p);
-        collectUndescribedProperties(sub, p, out);
+        collectUndescribedProperties(sub, p, out, effectiveRoot, chain);
         if (isRecord(sub.items))
-            collectUndescribedProperties(sub.items, `${p}[]`, out);
+            collectUndescribedProperties(sub.items, `${p}[]`, out, effectiveRoot, chain);
     }
 }
 function buildResult(profile, findings) {
@@ -212,6 +250,22 @@ async function replayProfile(session, target, profile, opts) {
     }
     // stdout tolerance.
     const badLines = session.lines.filter((line) => !line.jsonRpc);
+    // 0.1.5 audit F7: the retained lines are not all the evidence —
+    // beyond the retention cap the session counts dropped lines, and
+    // pollution that only exists in the dropped region used to pass
+    // every profile while failing L1 on the same evidence. The two
+    // judges now read the same counters.
+    if (badLines.length === 0 && session.droppedBadLineCount > 0) {
+        const firstRaw = session.firstDroppedBadLine ?? "";
+        const firstSliced = firstRaw.length > 120 ? firstRaw.slice(0, 120) + "…" : firstRaw;
+        const first = (0, redact_1.redactSecrets)(firstSliced);
+        findings.push({
+            rule: "stdoutTolerance",
+            severity: rules.stdoutTolerance,
+            message: `${session.droppedBadLineCount} non-protocol line(s) on stdout beyond the retention cap of ${session.lines.length} retained line(s). First offender: ${JSON.stringify(first)} — ` +
+                "hosts read stdout as the protocol stream",
+        });
+    }
     if (badLines.length > 0) {
         const firstRaw = badLines[0].raw;
         const firstSliced = firstRaw.length > 120 ? firstRaw.slice(0, 120) + "…" : firstRaw;

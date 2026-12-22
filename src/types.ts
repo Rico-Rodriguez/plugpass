@@ -1,6 +1,6 @@
 /** Shared types for Plugpass. */
 
-export const PLUGPASS_VERSION = "0.1.4";
+export const PLUGPASS_VERSION = "0.1.5";
 
 /** A server to check: a command a host would spawn, plus optional config name. */
 export interface ServerTarget {
@@ -227,6 +227,12 @@ export interface ServerReport {
    * layer's verdict depends on it.
    */
   exit?: ExitInfo;
+  /**
+   * Present when the run was filtered with --only: the layers the
+   * user selected. Renderers use it so a filtered GREEN never claims
+   * "all layers pass" (0.1.5 audit — filtered-run overstatement).
+   */
+  onlyLayers?: LayerId[];
   /** Present only when the handshake completed. */
   serverInfo?: {
     name: string;

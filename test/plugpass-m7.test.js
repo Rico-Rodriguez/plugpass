@@ -232,7 +232,14 @@ test("verdict headline: skipped layers are named — 'all checked layers pass', 
   assert.match(res.stdout, /plugpass: GREEN · 4\/4 layers pass · good-weather v1\.0\.0 · 1 tool\(s\) \(not run: L4 eval, L5 profiles, L6 auth\)/);
 });
 
-test("verdict headline: a run with nothing skipped keeps the original wording exactly", async () => {
+// 0.1.5 audit correction: this test used to pin "all layers pass" for
+// a run filtered with --only L0–L5 (nothing skipped WITHIN the report,
+// but L6 never ran). A filtered run claiming "all layers pass" is the
+// overstatement the 0.1.5 audit flagged — the verdict now names the
+// selection. The test below pins the corrected wording for the same
+// run, and the unfiltered-wording branch survives only for runs whose
+// selection covers all seven layers.
+test("verdict headline: a filtered run names its selection instead of claiming all layers", async () => {
   const { runCheck } = require(path.join(ROOT, "dist", "check.js"));
   const { renderServerReport } = require(path.join(ROOT, "dist", "report", "render.js"));
   const { getProfile } = require(path.join(ROOT, "dist", "profiles", "index.js"));
@@ -249,8 +256,11 @@ test("verdict headline: a run with nothing skipped keeps the original wording ex
   assert.equal(report.green, true);
   assert.ok(report.layers.every((l) => !l.skipped), "this run must skip nothing");
   const rendered = renderServerReport(report);
-  assert.ok(rendered.includes("VERDICT: GREEN — all layers pass"), rendered);
-  assert.ok(!rendered.includes("all checked layers pass"), rendered);
+  assert.ok(
+    rendered.includes("VERDICT: GREEN — all checked layers pass (ran only: L0, L1, L2, L3, L4, L5)"),
+    rendered,
+  );
+  assert.ok(!rendered.includes("VERDICT: GREEN — all layers pass"), rendered);
 });
 
 // ------------------------------------------------------------ defect 11 ---

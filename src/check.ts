@@ -9,7 +9,7 @@ import { evaluateL0Url, evaluateL6, probeUrlTarget } from "./layers/l6-auth";
 import type { ModelProvider } from "./models";
 import { runProfiles } from "./profiles/engine";
 import { redactSecrets, redactUrl } from "./redact";
-import { Session, OBSERVE_MS, SETTLE_MS } from "./session";
+import { describeSpawn, Session, OBSERVE_MS, SETTLE_MS } from "./session";
 import {
   ToolError,
   type ExitInfo,
@@ -70,6 +70,103 @@ function describeExit(code: number | null, signal: string | null): string {
 }
 
 /**
+ * The secret values a target's own config declares (0.1.5 audit F1).
+ * MCP configs routinely carry credentials in the entry's `env` block;
+ * if the server under test echoes its environment — a common
+ * crash-dump behaviour — those values must not land in reports. The
+ * redactor's patterns alone miss most real key shapes, so every
+ * report-bound string is scrubbed against these exact values too.
+ *
+ * Only values of credential-NAMED keys count: scrubbing every env
+ * value would mangle benign evidence (a tool result echoing
+ * `REGION=us-east-1` or a config marker is evidence, not a leak),
+ * and a value is only a leak when the variable exists to carry a
+ * credential.
+ */
+const SECRET_KEY_NAME =
+  /key|token|secret|passw|passwd|auth|credential|private|session|cookie/i;
+
+function targetSecrets(target: ServerTarget): string[] {
+  return Object.entries(target.env ?? {})
+    .filter(
+      ([k, v]) =>
+        SECRET_KEY_NAME.test(k) && typeof v === "string" && v.length >= 4,
+    )
+    .map(([, v]) => v);
+}
+
+function scrubValue(value: unknown, secrets: readonly string[]): unknown {
+  if (typeof value === "string") return redactSecrets(value, secrets);
+  if (Array.isArray(value)) return value.map((v) => scrubValue(v, secrets));
+  if (typeof value === "object" && value !== null) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = scrubValue(v, secrets);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Scrub a finished report against the target's declared secrets:
+ * every detail string, finding, transcript and step the report
+ * carries. Layer code already pattern-redacts at the source; this
+ * pass is what catches the config's own values, which no pattern
+ * can know (audit F1, external H03/H04/H05).
+ */
+function scrubReport(report: ServerReport, secrets: string[]): void {
+  if (secrets.length === 0) return;
+  report.heading = redactSecrets(report.heading, secrets);
+  if (report.stderr) report.stderr = redactSecrets(report.stderr, secrets);
+  for (const layer of report.layers) {
+    layer.detail = redactSecrets(layer.detail, secrets);
+    for (const f of layer.findings ?? []) {
+      f.message = redactSecrets(f.message, secrets);
+    }
+    if (layer.eval) {
+      for (const t of layer.eval.tools) {
+        t.reason = redactSecrets(t.reason, secrets);
+        t.probeDetail = redactSecrets(t.probeDetail, secrets);
+        for (const ev of t.transcript) {
+          if ("text" in ev && typeof ev.text === "string") {
+            ev.text = redactSecrets(ev.text, secrets);
+          }
+          if (ev.kind === "tool-call") {
+            ev.result = redactSecrets(ev.result, secrets);
+            ev.arguments = scrubValue(ev.arguments, secrets) as Record<
+              string,
+              unknown
+            >;
+          }
+          if (ev.kind === "model" && ev.calls) {
+            for (const c of ev.calls) {
+              c.arguments = scrubValue(c.arguments, secrets) as Record<
+                string,
+                unknown
+              >;
+            }
+          }
+        }
+      }
+    }
+    if (layer.profiles) {
+      for (const r of layer.profiles.results) {
+        r.detail = redactSecrets(r.detail, secrets);
+        for (const f of r.findings) {
+          f.message = redactSecrets(f.message, secrets);
+        }
+      }
+    }
+    if (layer.auth) {
+      for (const s of layer.auth.steps) {
+        s.detail = redactSecrets(s.detail, secrets);
+      }
+    }
+  }
+}
+
+/**
  * Run one target through L0–L4 and produce its report.
  * Throws ToolError when the check itself cannot run (e.g. spawn ENOENT).
  */
@@ -78,15 +175,29 @@ export async function runCheck(
   opts: CheckOptions,
 ): Promise<ServerReport> {
   const startedAt = Date.now();
-  const session = Session.start(target);
   const want = (layer: LayerId): boolean => !opts.only || opts.only.has(layer);
+  const secrets = targetSecrets(target);
+
+  // 0.1.5 audit H06: the main session exists to serve L0–L4. A run
+  // that selects none of them (only L5, which spawns its own
+  // sessions, or only L6, which does not apply to stdio targets) must
+  // not spawn the target at all just to throw the process away.
+  const needsSession =
+    want("L0") || want("L1") || want("L2") || want("L3") || want("L4");
+  if (!needsSession && !want("L5")) {
+    const selected = opts.only ? [...opts.only].join(", ") : "all layers";
+    throw new ToolError(
+      `nothing was checked: every selected layer (${selected}) was skipped for this target, so there is no verdict to give — refusing to call an empty check GREEN`,
+    );
+  }
+  const session = needsSession ? Session.start(target) : null;
 
   let settle: "alive" | "exited" | "spawn-error" = "alive";
   let handshake: HandshakeOutcome | null = null;
   let adapter: McpAdapter | null = null;
   let l4Result: LayerResult | null = null;
   let exitBeforeDispose: ExitInfo | null = null;
-  try {
+  if (session) try {
     settle = await session.waitForSettle(SETTLE_MS);
 
     if (settle === "spawn-error") {
@@ -122,13 +233,17 @@ export async function runCheck(
         maxTools: opts.eval.maxTools,
         maxTurns: opts.eval.maxTurns,
       });
-    } else if (handshake !== null && handshake.stage === "done") {
+    }
+    if (handshake !== null && handshake.stage === "done") {
       // Audit item #12: keep watching stdout for a short observation
       // window after the handshake instead of disposing the instant
       // tools/list returns — lazy pollution (a timer-fired deprecation
       // warning, a reconnect banner) is the flagship bug class, and it
-      // does not happen during startup. (When L4 ran, its tool calls
-      // already exercised the session well past this window.)
+      // does not happen during startup. 0.1.5: the window now runs
+      // even when L4 ran — the eval used to replace it on the theory
+      // that its traffic exercised the session past the window, but a
+      // fast or budget-capped eval can finish well inside it, and a
+      // shortened window is a shortened check.
       await session.waitForSettle(OBSERVE_MS);
     }
     // Capture the exit state BEFORE the finally-block dispose: an exit
@@ -144,15 +259,16 @@ export async function runCheck(
     await session.dispose();
   }
 
-  const exit = session.exit;
+  const exit = session?.exit ?? null;
   // stderr is quoted in layer details and attached to the report; a
   // server that logs credential material must not leak it into CI logs
-  // through plugpass — redact before any use.
-  const rawStderrFirst = session.firstStderrLine();
+  // through plugpass — redact before any use, including against the
+  // target's own config-declared secrets (audit F1).
+  const rawStderrFirst = session?.firstStderrLine();
   const stderrFirst = rawStderrFirst
-    ? redactSecrets(rawStderrFirst)
+    ? redactSecrets(rawStderrFirst, secrets)
     : rawStderrFirst;
-  const stderrFull = session.stderrText();
+  const stderrFull = session?.stderrText() ?? "";
 
   // "Died during launch" is a judgement over the whole startup, not just the
   // settle window: a process that exits before it ever answers initialize
@@ -174,6 +290,19 @@ export async function runCheck(
           stderrFirst,
         })
       : evaluateL0({ status: "alive", settleMs: SETTLE_MS });
+    // 0.1.5 audits K1/K2, C01/C02, F5: L0 says what was ACTUALLY
+    // spawned — the resolved target and the PATH used — plus the
+    // warnings that attach to how it was spawned (cmd.exe fallback,
+    // interpreter-as-command, PATH resolution). The resolution used
+    // to be computed on Windows and thrown away, and never computed
+    // at all on POSIX.
+    if (session) {
+      const spawnInfo = describeSpawn(session.spawnPlan, target, session.childEnv);
+      l0.detail += ` ${spawnInfo.text}.`;
+      for (const warning of spawnInfo.warnings) {
+        l0.detail += ` ${warning}.`;
+      }
+    }
     // Disclosure only: a server that completed the handshake and then
     // exited on its own before dispose is worth a plain note, but no
     // layer fails for it (whether it should fail is an open decision).
@@ -193,7 +322,7 @@ export async function runCheck(
     // But a server that died during launch without writing a single line
     // never had a stream at all — passing L1 on zero lines would declare
     // a dead server GREEN under `--only L1` (audit item #27).
-    if (diedDuringLaunch && session.lines.length === 0) {
+    if (diedDuringLaunch && session!.lines.length === 0) {
       layers.push(
         notReached(
           "L1",
@@ -201,14 +330,45 @@ export async function runCheck(
           `server exited during launch (${describeExit(exit?.code ?? null, exit?.signal ?? null)}) before writing anything to stdout`,
         ),
       );
-    } else {
+    } else if (
+      adapter !== null &&
+      handshake !== null &&
+      handshake.stage !== "done" &&
+      session!.lines.length === 0
+    ) {
+      // 0.1.5 audit H08: a live but silent server — never answered
+      // the handshake, never wrote a line — used to PASS L1 on the
+      // vacuous "0 lines, all valid" and go GREEN under `--only L1`.
+      // There was no stream to judge; say so instead.
       layers.push(
-        evaluateL1(session.lines, {
-          droppedLineCount: session.droppedLineCount,
-          droppedBadLineCount: session.droppedBadLineCount,
-          firstDroppedBadLine: session.firstDroppedBadLine,
-        }),
+        notReached(
+          "L1",
+          "stream",
+          "the server stayed alive but never answered the handshake and wrote nothing to stdout, so there was no protocol stream to judge — a silent server has not passed a stream check",
+        ),
       );
+    } else {
+      const l1 = evaluateL1(session!.lines, {
+        droppedLineCount: session!.droppedLineCount,
+        droppedBadLineCount: session!.droppedBadLineCount,
+        firstDroppedBadLine: session!.firstDroppedBadLine,
+      });
+      // 0.1.5 audit K3: the default run issues no tools/call (only
+      // the opt-in L4 eval does), so pollution that fires on a
+      // server's first tool call is outside the default check's
+      // coverage. The L1 pass must say that, not imply the whole
+      // stream life was exercised.
+      if (l1.ok && !opts.eval && handshake !== null && handshake.stage === "done") {
+        l1.detail +=
+          " Note: this run issued no tools/call (the L4 eval is off) — pollution that only fires on a server's first tool call is not covered by the default check; run with --eval to exercise tool calls.";
+      }
+      // 0.1.5 audit F10: output printed while plugpass shut the
+      // server down is excluded from judgement (it is teardown noise
+      // plugpass provoked) — disclose the exclusion and its size.
+      if (session!.teardownLineCount > 0) {
+        l1.detail += ` Note: ${session!.teardownLineCount} line(s) printed while plugpass was shutting the server down were not judged — shutdown output is not session evidence.`;
+      }
+      layers.push(l1);
     }
   }
   if (want("L2")) {
@@ -311,29 +471,54 @@ export async function runCheck(
       : undefined;
 
   const elapsedMs = Date.now() - startedAt;
-  const cmdline = [target.command, ...target.args].join(" ");
+  // 0.1.5 audit F1: an argument that IS one of the config's declared
+  // secret values (a credential passed on the command line) is
+  // redacted in the report's copy of the target and in the heading —
+  // the spawn above used the real values; only what is rendered is
+  // scrubbed.
+  const displayArgs = target.args.map((a) =>
+    secrets.includes(a) ? "[redacted]" : a,
+  );
+  const displayTarget: ServerTarget = {
+    ...target,
+    args: displayArgs,
+    ...(target.env
+      ? {
+          env: Object.fromEntries(
+            Object.entries(target.env).map(([k, v]) => [
+              k,
+              secrets.includes(v) ? "[redacted]" : v,
+            ]),
+          ),
+        }
+      : {}),
+  };
+  const cmdline = [target.command, ...displayArgs].join(" ");
   const heading = `${target.name ? `[${target.name}] ` : "check: "}${cmdline} (${(elapsedMs / 1000).toFixed(1)}s)`;
 
-  return {
-    target,
+  const report: ServerReport = {
+    target: displayTarget,
     heading,
     layers,
     green,
     elapsedMs,
     serverInfo,
+    ...(opts.only ? { onlyLayers: [...opts.only] } : {}),
     ...(exitBeforeDispose ? { exit: exitBeforeDispose } : {}),
     // stderr is attached to the report (audit item #30), capped — it is
     // the server's own diagnostic channel and must not vanish silently.
     ...(stderrFull.trim()
       ? {
           stderr:
-            redactSecrets(stderrFull.slice(0, 8192)) +
-            (session.stderrTruncated
+            redactSecrets(stderrFull.slice(0, 8192), secrets) +
+            (session?.stderrTruncated
               ? "\n[stderr truncated — the server wrote more than plugpass retains]"
               : ""),
         }
       : {}),
   };
+  scrubReport(report, secrets);
+  return report;
 }
 
 /**
@@ -398,5 +583,12 @@ export async function runUrlCheck(
   const green = judgeVerdict(layers, opts.only);
   const elapsedMs = Date.now() - startedAt;
   const heading = `${name ? `[${name}] ` : "check: "}${redactUrl(url)} (${(elapsedMs / 1000).toFixed(1)}s)`;
-  return { target, heading, layers, green, elapsedMs };
+  return {
+    target,
+    heading,
+    layers,
+    green,
+    elapsedMs,
+    ...(opts.only ? { onlyLayers: [...opts.only] } : {}),
+  };
 }

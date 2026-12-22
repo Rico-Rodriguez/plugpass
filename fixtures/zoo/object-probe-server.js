@@ -3,6 +3,10 @@
 // an optional first property declared type "object" (options). A probe
 // that puts an object into "options" is schema-valid, so a wrong-type
 // probe must use a different type (e.g. a string) to test validation.
+// The tool is annotated destructiveHint: false — since 0.1.5 (audit
+// H12) the wrong-type probe only fires at tools annotated
+// non-destructive; the unannotated twin of this server lives in
+// unannotated-probe-server.js and must NOT be probed.
 const readline = require("readline");
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
@@ -23,6 +27,7 @@ rl.on("line", (line) => {
       tools: [
         {
           name: "configure_display",
+          annotations: { destructiveHint: false },
           description: "Configure the display options for the current session. Use this whenever someone asks to configure display settings.",
           inputSchema: {
             type: "object",

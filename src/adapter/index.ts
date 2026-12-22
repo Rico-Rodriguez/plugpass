@@ -231,6 +231,26 @@ export class McpAdapter {
     const init = await this.initialize(initTimeoutMs);
     if (init.status !== "ok") return { stage: "initialize", outcome: init };
     this.notify("notifications/initialized");
+    // 0.1.5 audit F9: a capabilities object that HAS a "tools" key
+    // whose value is not an object (`tools: true`) is malformed, not
+    // "no tools capability" — silently downgrading it let a broken
+    // handshake pass as a valid no-tools server. Absent is fine (see
+    // below); present-but-wrong is an invalid initialize result.
+    if (
+      "tools" in init.info.capabilities &&
+      !isRecord(init.info.capabilities.tools)
+    ) {
+      return {
+        stage: "initialize",
+        outcome: {
+          status: "invalid-result",
+          missing: ["capabilities.tools (declared but not an object)"],
+          received: truncate(
+            JSON.stringify(init.info.capabilities.tools) ?? "undefined",
+          ),
+        },
+      };
+    }
     // Audit item #16: respect the negotiated capabilities. A server that
     // declares no tools capability (resources-only, prompts-only, …) is
     // a valid MCP server; demanding tools/list of it and failing L2 on

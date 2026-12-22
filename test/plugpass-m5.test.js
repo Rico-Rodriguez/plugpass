@@ -416,7 +416,9 @@ test("audit #18: authorization_servers containing a non-URL fails step 1 cleanly
     const l6 = report.layers.find((l) => l.layer === "L6");
     assert.equal(l6.ok, false);
     assert.equal(l6.auth.steps[0].ok, false);
-    assert.match(l6.auth.steps[0].detail, /not a usable http\(s\) URL/);
+    // 0.1.5 (audit H17): the wording now names the stricter rule —
+    // auth URLs must be https, or http on loopback only.
+    assert.match(l6.auth.steps[0].detail, /not a usable auth URL \(https, or http on loopback only\)/);
   } finally {
     server.close();
   }

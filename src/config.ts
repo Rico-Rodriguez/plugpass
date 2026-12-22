@@ -132,6 +132,18 @@ export function loadHostConfig(configPath: string): LoadedConfig {
           `server "${name}" in ${abs} has "env" that is not an object of string values`,
         );
       }
+      // 0.1.5 audit (env-key validation): a key that is not a legal
+      // environment-variable name (contains "=", whitespace, starts
+      // with a digit, …) cannot be handed to spawn as intended — it
+      // is a config typo, and naming it beats spawning garbage.
+      const badKey = Object.keys(entry.env as Record<string, string>).find(
+        (k) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(k),
+      );
+      if (badKey !== undefined) {
+        throw new ToolError(
+          `server "${name}" in ${abs} has an "env" key that is not a valid environment variable name: ${JSON.stringify(badKey)}`,
+        );
+      }
       env = entry.env as Record<string, string>;
     }
 

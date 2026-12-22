@@ -32,8 +32,17 @@ export const OBSERVE_MS = 1500;
 const MAX_STDERR_CHARS = 256 * 1024;
 /** Retained stdout lines; beyond this, lines are counted, not stored. */
 const MAX_LINES = 10_000;
-/** A single line without a newline, larger than this, is flushed as-is. */
-const MAX_LINE_CHARS = 1 << 20;
+/**
+ * A single line without a newline, larger than this, is flushed as-is.
+ * This used to be 1 MiB, which split legitimate single-line JSON-RPC
+ * messages — a tools/list response from a catalog-heavy server is one
+ * line by framing, and can exceed 1 MiB — into fragments that neither
+ * parsed (the handshake starved) nor passed L1, blaming the server for
+ * plugpass's own cap (0.1.5 audit F3). 16 MiB keeps the memory bound
+ * while leaving realistic catalogs intact; a line beyond even this is
+ * flushed and judged as the non-protocol output it appears to be.
+ */
+const MAX_LINE_CHARS = 16 << 20;
 
 /**
  * The environment a spawned server gets (audit item #13). The child used
@@ -77,23 +86,66 @@ const ENV_ALLOWLIST_LOWER: ReadonlySet<string> = new Set(
   ENV_ALLOWLIST.map((k) => k.toLowerCase()),
 );
 
+/**
+ * The LC_* locale variables a host environment legitimately carries.
+ * The allowlist used to pass ANY key starting with "lc_" (0.1.5 audit
+ * H02) — an unbounded wildcard in a list whose whole point is to be
+ * enumerable. Only the standard locale categories cross over now.
+ */
+const LC_ALLOWLIST: ReadonlySet<string> = new Set([
+  "lc_all",
+  "lc_collate",
+  "lc_ctype",
+  "lc_messages",
+  "lc_monetary",
+  "lc_numeric",
+  "lc_time",
+  "lc_paper",
+  "lc_name",
+  "lc_address",
+  "lc_telephone",
+  "lc_measurement",
+  "lc_identification",
+]);
+
 export function buildChildEnv(target: ServerTarget): Record<string, string> {
   const env: Record<string, string> = {};
+  // Windows environment blocks are case-insensitive: if the child
+  // env somehow carried both "Path" and "PATH", which one the child
+  // sees would be a coin flip — and the Windows resolver inspects
+  // the same map, so it could resolve against one and spawn with
+  // the other (0.1.5 audit H01). On win32, first occurrence wins and
+  // later case-variants are dropped. On POSIX the dedupe does NOT
+  // apply: there "Path" and "PATH" are genuinely different
+  // variables, and both are the user's to pass.
+  const dedupeCase = process.platform === "win32";
+  const seen = new Set<string>();
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue;
+    const lower = key.toLowerCase();
+    if (dedupeCase && seen.has(lower)) continue;
     // Case-insensitive match: Windows names its variable "Path", not
     // "PATH" — a case-sensitive match spawned Windows children with no
     // PATH at all. The original key casing is preserved when copying.
-    if (
-      ENV_ALLOWLIST_LOWER.has(key.toLowerCase()) ||
-      key.toLowerCase().startsWith("lc_")
-    ) {
+    if (ENV_ALLOWLIST_LOWER.has(lower) || LC_ALLOWLIST.has(lower)) {
       env[key] = value;
+      seen.add(lower);
     }
   }
   // Config-declared variables are the server's own contract: they win.
   for (const [key, value] of Object.entries(target.env ?? {})) {
+    const lower = key.toLowerCase();
+    if (dedupeCase && seen.has(lower)) {
+      // Replace the inherited case-variant so the child gets exactly
+      // one spelling of the name (see above).
+      for (const existing of Object.keys(env)) {
+        if (existing.toLowerCase() === lower && existing !== key) {
+          delete env[existing];
+        }
+      }
+    }
     env[key] = value;
+    seen.add(lower);
   }
   return env;
 }
@@ -106,12 +158,29 @@ export interface SpawnPlan {
   windowsVerbatimArguments?: boolean;
   /** Set when the plan rewrote the command (Windows shim resolution). */
   resolvedVia?: string;
+  /**
+   * Display only (0.1.5 audit K2): the absolute path the command
+   * resolved to, when resolution found one. Never used to spawn —
+   * spawn always gets `command` — it exists so the report can say
+   * WHAT actually ran instead of only what was asked for.
+   */
+  resolvedTarget?: string;
+  /** True when `command` was a bare name found by searching PATH. */
+  resolvedViaPath?: boolean;
 }
 
 export interface SpawnResolveDeps {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   fileExists?: (p: string) => boolean;
+  /**
+   * The directory the CHILD will run in (the target's cwd), when it
+   * differs from plugpass's own. Relative probes (a relative PATH
+   * entry, the bare-name fallback) are resolved against it — probing
+   * them against plugpass's cwd inspects one file and runs another
+   * (0.1.5 audit H01).
+   */
+  cwd?: string;
 }
 
 /**
@@ -221,9 +290,42 @@ export function resolveSpawnPlan(
   deps: SpawnResolveDeps = {},
 ): SpawnPlan {
   const platform = deps.platform ?? process.platform;
-  if (platform !== "win32") return { command, args };
   const env = deps.env ?? process.env;
   const fileExists = deps.fileExists ?? ((p: string) => fs.existsSync(p));
+  if (platform !== "win32") {
+    // POSIX spawn behaviour is unchanged (spawn searches PATH itself).
+    // But compute the resolution for the REPORT (audit K2): the
+    // absolute path of the executable PATH search finds first, so L0
+    // can name what actually ran. Display only — spawn still gets
+    // the bare command and does its own identical search.
+    if (/[\\/]/.test(command)) {
+      return {
+        command,
+        args,
+        ...(fileExists(command)
+          ? { resolvedTarget: path.resolve(deps.cwd ?? process.cwd(), command) }
+          : {}),
+      };
+    }
+    const pathEnv =
+      Object.entries(env).find(([k]) => k.toLowerCase() === "path")?.[1] ??
+      "";
+    for (const dir of pathEnv.split(":")) {
+      if (!dir) continue;
+      const candidate = path.join(dir, command);
+      if (fileExists(candidate)) {
+        return {
+          command,
+          args,
+          resolvedTarget: path.isAbsolute(candidate)
+            ? candidate
+            : path.resolve(deps.cwd ?? process.cwd(), candidate),
+          resolvedViaPath: true,
+        };
+      }
+    }
+    return { command, args };
+  }
 
   const pathext = (env.PATHEXT || ".COM;.EXE;.BAT;.CMD")
     .split(";")
@@ -237,35 +339,64 @@ export function resolveSpawnPlan(
     return pathext.map((ext) => base + ext);
   };
 
-  const bases: string[] = [];
+  // The directory the child will run in. Relative probes (a relative
+  // PATH entry, the bare-name fallback) must be resolved against IT,
+  // not against plugpass's own cwd: fileExists() follows the caller's
+  // cwd, so probing a relative candidate directly inspects whatever
+  // sits in plugpass's directory while spawn would run the file in
+  // the child's — inspect-one-run-another (0.1.5 audit H01).
+  const childCwd = deps.cwd ?? process.cwd();
+  const bases: Array<{ base: string; viaPath: boolean }> = [];
   if (hasPathSep) {
-    bases.push(command);
+    bases.push({ base: command, viaPath: false });
   } else {
     const pathEnv =
       Object.entries(env).find(([k]) => k.toLowerCase() === "path")?.[1] ??
       "";
     for (const dir of pathEnv.split(";")) {
-      if (dir.trim()) bases.push(path.win32.join(dir, command));
+      if (!dir.trim()) continue;
+      const absDir = path.win32.isAbsolute(dir)
+        ? dir
+        : path.win32.join(childCwd, dir);
+      bases.push({ base: path.win32.join(absDir, command), viaPath: true });
     }
-    // Also try the bare name last, so a relative shim still resolves.
-    bases.push(command);
+    // Also try the bare name last, so a relative shim still resolves —
+    // probed (and used) as an absolute path under the child's cwd.
+    bases.push({
+      base: path.win32.join(childCwd, command),
+      viaPath: false,
+    });
   }
 
-  for (const base of bases) {
+  for (const { base, viaPath } of bases) {
     for (const candidate of candidatesFor(base)) {
       if (!fileExists(candidate)) continue;
       const ext = path.win32.extname(candidate).toLowerCase();
       if (ext === ".exe" || ext === ".com") {
-        return { command: candidate, args };
+        return {
+          command: candidate,
+          args,
+          resolvedTarget: candidate,
+          ...(viaPath ? { resolvedViaPath: true } : {}),
+        };
       }
       if (ext === ".cmd" || ext === ".bat") {
-        return (
+        const plan =
           tryJsShim(candidate, args, fileExists) ??
-          cmdFallback(candidate, args, env)
-        );
+          cmdFallback(candidate, args, env);
+        return {
+          ...plan,
+          resolvedTarget: candidate,
+          ...(viaPath ? { resolvedViaPath: true } : {}),
+        };
       }
       // An extensionless or other file found on PATH: let spawn try it.
-      return { command: candidate, args };
+      return {
+        command: candidate,
+        args,
+        resolvedTarget: candidate,
+        ...(viaPath ? { resolvedViaPath: true } : {}),
+      };
     }
   }
   return { command, args };
@@ -279,6 +410,80 @@ export function resolveSpawnPlan(
  * which ones are valid JSON-RPC, per the adapter's syntax module), captures
  * stderr, and tracks exit/spawn state. Meaning is the adapter's job.
  */
+/**
+ * Shell / script interpreters a config can name directly as the
+ * command. Plugpass spawns what the config names — exactly as a host
+ * would (0.1.5 audit C02) — but when the "server" is itself an
+ * interpreter, everything interesting rides in its arguments, which
+ * plugpass does not vet. L0 names that instead of hiding it.
+ */
+const SHELL_INTERPRETERS: ReadonlySet<string> = new Set([
+  "cmd",
+  "cmd.exe",
+  "powershell",
+  "powershell.exe",
+  "pwsh",
+  "pwsh.exe",
+  "bash",
+  "sh",
+  "zsh",
+  "fish",
+  "wscript",
+  "wscript.exe",
+  "cscript",
+  "cscript.exe",
+  "mshta",
+  "mshta.exe",
+]);
+
+/**
+ * The L0 spawn disclosure (0.1.5 audits K1/K2, C01/C02, F5): what was
+ * actually spawned (the resolved target, not just the requested
+ * command line), which PATH the resolution and the child used, and
+ * the warnings that attach to HOW it was spawned — the cmd.exe
+ * fallback (a shell interprets the line; %VAR% in arguments is
+ * expanded by cmd.exe before the server sees it) and direct
+ * interpreter commands. Pure and unit-testable.
+ */
+export function describeSpawn(
+  plan: SpawnPlan,
+  target: ServerTarget,
+  childEnv: Record<string, string>,
+): { text: string; warnings: string[] } {
+  const shown = plan.resolvedTarget ?? plan.command;
+  let text = `Spawned: ${shown}`;
+  if (plan.resolvedVia) text += ` (via ${plan.resolvedVia})`;
+  const pathKey = Object.keys(childEnv).find(
+    (k) => k.toLowerCase() === "path",
+  );
+  const pathValue = pathKey ? childEnv[pathKey] : "";
+  const pathShown =
+    pathValue.length > 200 ? pathValue.slice(0, 200) + "…" : pathValue;
+  text += `. PATH used: ${pathShown || "(none)"}`;
+
+  const warnings: string[] = [];
+  if (plan.windowsVerbatimArguments) {
+    warnings.push(
+      "warning: launched through the cmd.exe fallback used for .cmd/.bat shims — cmd.exe interprets the command line, and %VAR% sequences in the arguments are expanded by cmd.exe before the server sees them",
+    );
+  }
+  const commandBase = (plan.resolvedTarget ?? target.command)
+    .split(/[\\/]/)
+    .pop()!
+    .toLowerCase();
+  if (SHELL_INTERPRETERS.has(commandBase)) {
+    warnings.push(
+      `warning: the command is a shell/script interpreter (${commandBase}) — plugpass spawns what the config names, exactly as a host would, and does not vet the interpreter's own arguments`,
+    );
+  }
+  if (plan.resolvedViaPath) {
+    warnings.push(
+      "note: the command was resolved through the caller's PATH — a GUI host running with a minimal PATH may resolve it to a different binary, or not at all; plugpass inherits the caller's PATH and does not simulate a GUI host's PATH",
+    );
+  }
+  return { text, warnings };
+}
+
 export class Session {
   readonly lines: CapturedLine[] = [];
   /** Lines not retained because MAX_LINES was reached. */
@@ -287,6 +492,14 @@ export class Session {
   droppedBadLineCount = 0;
   /** The first dropped non-protocol line, retained as L1 evidence. */
   firstDroppedBadLine: string | null = null;
+  /**
+   * Lines the server printed after teardown began, which are NOT
+   * judged (0.1.5 audit F10): the exclusion is deliberate — output
+   * provoked by plugpass's own shutdown is not session evidence —
+   * but the report now discloses that it happened and how much
+   * output was excluded.
+   */
+  teardownLineCount = 0;
   /** True when stderr capture hit its cap and was truncated. */
   stderrTruncated = false;
   /** Set when writing to the child's stdin failed asynchronously (EPIPE). */
@@ -297,6 +510,10 @@ export class Session {
   onExit: ((info: ExitInfo) => void) | null = null;
 
   private readonly child: ChildProcess;
+  /** How the process was spawned (resolution included), for L0's detail. */
+  readonly spawnPlan: SpawnPlan;
+  /** The environment the child was actually given, for L0's detail. */
+  readonly childEnv: Record<string, string>;
   private stderrBuf = "";
   private stdoutBuf = "";
   private exitInfo: ExitInfo | null = null;
@@ -306,8 +523,14 @@ export class Session {
   private readonly closePromise: Promise<void>;
   private resolveClose: () => void = () => {};
 
-  private constructor(child: ChildProcess) {
+  private constructor(
+    child: ChildProcess,
+    spawnPlan: SpawnPlan,
+    childEnv: Record<string, string>,
+  ) {
     this.child = child;
+    this.spawnPlan = spawnPlan;
+    this.childEnv = childEnv;
     this.closePromise = new Promise((resolve) => {
       this.resolveClose = resolve;
     });
@@ -353,6 +576,7 @@ export class Session {
     const childEnv = buildChildEnv(target);
     const plan = resolveSpawnPlan(target.command, target.args, {
       env: childEnv,
+      ...(target.cwd ? { cwd: target.cwd } : {}),
     });
     const child = spawn(plan.command, plan.args, {
       stdio: ["pipe", "pipe", "pipe"],
@@ -369,7 +593,7 @@ export class Session {
       // back to signalling the child alone.
       ...(process.platform !== "win32" ? { detached: true } : {}),
     });
-    return new Session(child);
+    return new Session(child, plan, childEnv);
   }
 
   get spawnError(): Error | null {
@@ -446,6 +670,14 @@ export class Session {
         this.signalTree("SIGKILL");
         await this.waitForClose(250);
       }
+      // Drain: the child's final stdout chunk can still be in flight
+      // when 'close' resolves — the promise continuation runs before
+      // the pending stream callback, and evidence read straight after
+      // dispose() would miss (or miscount) the last lines. A short
+      // settle lets arrived data be recorded before anyone judges it
+      // (found by the 0.1.5 F10 test flaking ~1 run in 5).
+      await sleep(25);
+      this.flushStdoutRemainder();
     } else {
       // Let stderr/stdout finish flushing so reports can quote them.
       await this.waitForClose(300);
@@ -510,7 +742,12 @@ export class Session {
   }
 
   private recordLine(raw: string): void {
-    if (this.tearingDown) return; // shutdown output is not evidence
+    if (this.tearingDown) {
+      // Shutdown output is not evidence — but count it, so the report
+      // can disclose the exclusion instead of hiding it (audit F10).
+      this.teardownLineCount++;
+      return;
+    }
     let parsed: JsonRpcMessage | null = null;
     let messages: JsonRpcMessage[] = [];
     let valid = false;

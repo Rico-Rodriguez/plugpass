@@ -40,5 +40,14 @@ export function redactSecrets(text: string, secrets: readonly string[] = []): st
   }
   return out
     .replace(/\bsk-[A-Za-z0-9_-]{4,}/g, "sk-[redacted]")
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]");
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
+    // The shapes the first two patterns miss (0.1.5 audit F1): GitHub
+    // tokens, AWS access keys, Slack tokens, and JWTs are the
+    // credentials MCP configs most often carry in `env` blocks, and a
+    // server echoing its environment must not land them in a report.
+    .replace(/\bgh[pousr]_[A-Za-z0-9]{20,}/g, "[redacted]")
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}/g, "[redacted]")
+    .replace(/\bAKIA[A-Z0-9]{16}\b/g, "[redacted]")
+    .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}/g, "[redacted]")
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, "[redacted]");
 }

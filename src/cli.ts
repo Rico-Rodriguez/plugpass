@@ -79,6 +79,13 @@ interface ParsedArgs {
   url?: string;
   evalOpts?: CheckOptions["eval"];
   profiles?: HostProfile[];
+  /**
+   * Set when the eval's OpenAI-compatible endpoint came from
+   * --eval-base-url / OPENAI_BASE_URL: the note main() prints so the
+   * destination the catalog and API key are sent to is never ambient
+   * (0.1.5 audit H19).
+   */
+  evalEndpointNote?: string;
 }
 
 function parseTimeout(value: string | undefined): number {
@@ -402,6 +409,27 @@ function parseCheckArgs(args: string[]): ParsedArgs {
       }
     : undefined;
 
+  // 0.1.5 audit H19: when a base URL routes the openai provider, the
+  // tool catalog, tool results and the OPENAI_API_KEY all go to that
+  // endpoint. That is the feature (OpenAI-compatible providers), but
+  // when the URL came from the OPENAI_BASE_URL environment variable
+  // it may have been set for another tool entirely — name the
+  // destination and its source instead of sending silently.
+  let evalEndpointNote: string | undefined;
+  if (evalEnabled && resolvedBaseUrl !== undefined && evalProviderId === "openai") {
+    let host = resolvedBaseUrl;
+    try {
+      host = new URL(resolvedBaseUrl).host;
+    } catch {
+      /* parseBaseUrl already validated it */
+    }
+    const source =
+      evalBaseUrl !== undefined ? "--eval-base-url" : "the OPENAI_BASE_URL environment variable";
+    evalEndpointNote =
+      `note: the eval sends the tool catalog, tool results and the OPENAI_API_KEY to ${host} ` +
+      `(OpenAI-compatible endpoint from ${source})`;
+  }
+
   return {
     configPath,
     timeoutMs,
@@ -409,6 +437,7 @@ function parseCheckArgs(args: string[]): ParsedArgs {
     json,
     evalOpts,
     profiles,
+    evalEndpointNote,
     url,
     target:
       url === undefined && commandParts.length > 0
@@ -447,6 +476,10 @@ async function main(): Promise<number> {
       return 2;
     }
     throw err;
+  }
+
+  if (parsed.evalEndpointNote) {
+    console.error(`plugpass: ${parsed.evalEndpointNote}`);
   }
 
   try {

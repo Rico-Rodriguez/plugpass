@@ -13,6 +13,7 @@ const l5_profiles_1 = require("./layers/l5-profiles");
 const l6_auth_1 = require("./layers/l6-auth");
 const engine_1 = require("./profiles/engine");
 const redact_1 = require("./redact");
+const runtime_compare_1 = require("./runtime-compare");
 const session_1 = require("./session");
 Object.defineProperty(exports, "SETTLE_MS", { enumerable: true, get: function () { return session_1.SETTLE_MS; } });
 const types_1 = require("./types");
@@ -242,6 +243,24 @@ async function runCheck(target, opts) {
             l0.detail += ` ${spawnInfo.text}.`;
             for (const warning of spawnInfo.warnings) {
                 l0.detail += ` ${warning}.`;
+            }
+            // 0.1.6 RUNTIME_MISMATCH: the command was also resolved
+            // against a documented minimal GUI PATH (resolution only —
+            // resolveSpawnPlan). When the two resolutions land on
+            // different runtimes, L0 warns; it fails only when the
+            // GUI-resolved runtime violates a floor the server declares
+            // for itself. Unknown binaries are never probed (see
+            // runtime-compare.ts for the design and its safety line).
+            const runtime = await (0, runtime_compare_1.analyzeRuntimeMismatch)({
+                callerTarget: session.spawnPlan.resolvedTarget,
+                guiTarget: session.spawnPlan.guiResolvedTarget,
+                target,
+                cwd: target.cwd ?? process.cwd(),
+            });
+            if (runtime) {
+                l0.detail += ` ${runtime.text}`;
+                if (runtime.fail)
+                    l0.ok = false;
             }
         }
         // Disclosure only: a server that completed the handshake and then

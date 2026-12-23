@@ -108,7 +108,15 @@ test("posix: commands pass through untouched even when they are named npx", () =
     env: {},
     fileExists: () => true,
   });
-  assert.deepEqual(plan, { command: "npx", args: ["foo"] });
+  // The SPAWN plan is untouched: bare command, original args, no
+  // rewrite fields. (0.1.6 adds one display-only field, guiResolvedTarget,
+  // computed for the RUNTIME_MISMATCH comparison — spawn never reads it.)
+  assert.equal(plan.command, "npx");
+  assert.deepEqual(plan.args, ["foo"]);
+  assert.equal(plan.resolvedVia, undefined);
+  assert.equal(plan.windowsVerbatimArguments, undefined);
+  assert.equal(plan.resolvedTarget, undefined, "no PATH in env: nothing resolves for the caller");
+  assert.equal(plan.guiResolvedTarget, "/usr/local/bin/npx", "the GUI-PATH resolution is display-only");
 });
 
 test("quoteCmdArg: bare for simple args, quoted and escaped for specials", () => {

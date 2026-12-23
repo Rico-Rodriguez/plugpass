@@ -165,8 +165,45 @@ export interface SpawnPlan {
    * WHAT actually ran instead of only what was asked for.
    */
   resolvedTarget?: string;
+  /**
+   * Display only (0.1.6): the absolute path the same command resolves
+   * to against a documented minimal GUI PATH (see minimalGuiPath) —
+   * the resolution a GUI host would get. Resolution only: nothing is
+   * ever spawned from it. The runtime comparison (RUNTIME_MISMATCH)
+   * compares this against `resolvedTarget`.
+   */
+  guiResolvedTarget?: string;
   /** True when `command` was a bare name found by searching PATH. */
   resolvedViaPath?: boolean;
+}
+
+/**
+ * The minimal PATH a GUI host inherits, per platform (0.1.6). These
+ * are the documented baselines, not a probe of the user's actual GUI
+ * session: a macOS GUI app launched from Finder/Dock gets the
+ * launchd default (`/usr/bin:/bin:/usr/sbin:/sbin`); a Windows GUI
+ * process gets the system PATH core (System32, the Windows directory,
+ * Wbem); a Linux desktop session's bare fallback is
+ * `/usr/local/bin:/usr/bin:/bin`. Plugpass resolves the target
+ * command against this PATH as well as the caller's, purely to
+ * COMPARE the two resolutions — a GUI host is still not simulated
+ * (its env, cwd and per-app tweaks remain its own).
+ */
+export function minimalGuiPath(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+): string {
+  if (platform === "win32") {
+    const root =
+      env.SystemRoot || env.SYSTEMROOT || env.windir || "C:\\Windows";
+    return [
+      `${root}\\System32`,
+      root,
+      `${root}\\System32\\Wbem`,
+    ].join(";");
+  }
+  if (platform === "darwin") return "/usr/bin:/bin:/usr/sbin:/sbin";
+  return "/usr/local/bin:/usr/bin:/bin";
 }
 
 export interface SpawnResolveDeps {
@@ -266,67 +303,24 @@ function cmdFallback(
 }
 
 /**
- * Resolve how to spawn a command on the current platform.
- *
- * POSIX: returned unchanged — spawn finds executables via PATH itself.
- *
- * Windows (the 0.1.4 fix): Node's spawn with shell:false cannot launch
- * the .cmd shims Windows uses for npx/npm and most globally installed
- * CLIs — the bare name fails ENOENT and the .cmd path fails EINVAL
- * (CVE-2024-27980 hardening). So on win32 the command is resolved
- * through PATH + PATHEXT the way cmd.exe would:
- *   - a real .exe/.com is spawned directly by full path;
- *   - a known JS shim (npx, npm, ...) is spawned as node.exe on its
- *     real JS entry point — no shell anywhere;
- *   - any other .cmd/.bat goes through cmd.exe /d /s /c with every
- *     argument quoted (windowsVerbatimArguments), which is the
- *     documented way to run a batch file from Node;
- *   - an unresolvable command is returned unchanged, so spawn reports
- *     the genuine ENOENT and L0 names it, exactly as before.
+ * The win32 resolution core (see resolveSpawnPlan): the PATH +
+ * PATHEXT search with .cmd/.bat shim handling. Parameterised on the
+ * environment so the 0.1.6 GUI-PATH comparison can run the identical
+ * search against a different PATH and compare what it lands on.
+ * `childCwd` is the directory the CHILD will run in: relative probes
+ * (a relative PATH entry, the bare-name fallback) must be resolved
+ * against it, not against plugpass's own cwd — fileExists() follows
+ * the caller's cwd, so probing a relative candidate directly
+ * inspects whatever sits in plugpass's directory while spawn would
+ * run the file in the child's (0.1.5 audit H01).
  */
-export function resolveSpawnPlan(
+function resolveWin32Plan(
   command: string,
   args: string[],
-  deps: SpawnResolveDeps = {},
+  env: NodeJS.ProcessEnv,
+  fileExists: (p: string) => boolean,
+  childCwd: string,
 ): SpawnPlan {
-  const platform = deps.platform ?? process.platform;
-  const env = deps.env ?? process.env;
-  const fileExists = deps.fileExists ?? ((p: string) => fs.existsSync(p));
-  if (platform !== "win32") {
-    // POSIX spawn behaviour is unchanged (spawn searches PATH itself).
-    // But compute the resolution for the REPORT (audit K2): the
-    // absolute path of the executable PATH search finds first, so L0
-    // can name what actually ran. Display only — spawn still gets
-    // the bare command and does its own identical search.
-    if (/[\\/]/.test(command)) {
-      return {
-        command,
-        args,
-        ...(fileExists(command)
-          ? { resolvedTarget: path.resolve(deps.cwd ?? process.cwd(), command) }
-          : {}),
-      };
-    }
-    const pathEnv =
-      Object.entries(env).find(([k]) => k.toLowerCase() === "path")?.[1] ??
-      "";
-    for (const dir of pathEnv.split(":")) {
-      if (!dir) continue;
-      const candidate = path.join(dir, command);
-      if (fileExists(candidate)) {
-        return {
-          command,
-          args,
-          resolvedTarget: path.isAbsolute(candidate)
-            ? candidate
-            : path.resolve(deps.cwd ?? process.cwd(), candidate),
-          resolvedViaPath: true,
-        };
-      }
-    }
-    return { command, args };
-  }
-
   const pathext = (env.PATHEXT || ".COM;.EXE;.BAT;.CMD")
     .split(";")
     .map((e) => e.trim().toLowerCase())
@@ -339,13 +333,6 @@ export function resolveSpawnPlan(
     return pathext.map((ext) => base + ext);
   };
 
-  // The directory the child will run in. Relative probes (a relative
-  // PATH entry, the bare-name fallback) must be resolved against IT,
-  // not against plugpass's own cwd: fileExists() follows the caller's
-  // cwd, so probing a relative candidate directly inspects whatever
-  // sits in plugpass's directory while spawn would run the file in
-  // the child's — inspect-one-run-another (0.1.5 audit H01).
-  const childCwd = deps.cwd ?? process.cwd();
   const bases: Array<{ base: string; viaPath: boolean }> = [];
   if (hasPathSep) {
     bases.push({ base: command, viaPath: false });
@@ -400,6 +387,110 @@ export function resolveSpawnPlan(
     }
   }
   return { command, args };
+}
+
+/**
+ * Resolve how to spawn a command on the current platform.
+ *
+ * POSIX: returned unchanged — spawn finds executables via PATH itself.
+ *
+ * Windows (the 0.1.4 fix): Node's spawn with shell:false cannot launch
+ * the .cmd shims Windows uses for npx/npm and most globally installed
+ * CLIs — the bare name fails ENOENT and the .cmd path fails EINVAL
+ * (CVE-2024-27980 hardening). So on win32 the command is resolved
+ * through PATH + PATHEXT the way cmd.exe would:
+ *   - a real .exe/.com is spawned directly by full path;
+ *   - a known JS shim (npx, npm, ...) is spawned as node.exe on its
+ *     real JS entry point — no shell anywhere;
+ *   - any other .cmd/.bat goes through cmd.exe /d /s /c with every
+ *     argument quoted (windowsVerbatimArguments), which is the
+ *     documented way to run a batch file from Node;
+ *   - an unresolvable command is returned unchanged, so spawn reports
+ *     the genuine ENOENT and L0 names it, exactly as before.
+ */
+export function resolveSpawnPlan(
+  command: string,
+  args: string[],
+  deps: SpawnResolveDeps = {},
+): SpawnPlan {
+  const platform = deps.platform ?? process.platform;
+  const env = deps.env ?? process.env;
+  const fileExists = deps.fileExists ?? ((p: string) => fs.existsSync(p));
+  if (platform !== "win32") {
+    // POSIX spawn behaviour is unchanged (spawn searches PATH itself).
+    // But compute the resolution for the REPORT (audit K2): the
+    // absolute path of the executable PATH search finds first, so L0
+    // can name what actually ran. Display only — spawn still gets
+    // the bare command and does its own identical search.
+    const cwd = deps.cwd ?? process.cwd();
+    const searchPath = (pathEnv: string): string | undefined => {
+      for (const dir of pathEnv.split(":")) {
+        if (!dir) continue;
+        const candidate = path.join(dir, command);
+        if (fileExists(candidate)) {
+          return path.isAbsolute(candidate)
+            ? candidate
+            : path.resolve(cwd, candidate);
+        }
+      }
+      return undefined;
+    };
+    if (/[\\/]/.test(command)) {
+      // An explicit path resolves the same way for every host: the
+      // GUI resolution IS the caller resolution when the file exists.
+      if (!fileExists(command)) return { command, args };
+      const resolved = path.resolve(cwd, command);
+      return {
+        command,
+        args,
+        resolvedTarget: resolved,
+        guiResolvedTarget: resolved,
+      };
+    }
+    const pathEnv =
+      Object.entries(env).find(([k]) => k.toLowerCase() === "path")?.[1] ??
+      "";
+    const resolvedTarget = searchPath(pathEnv);
+    // 0.1.6: the second resolution, against the minimal GUI PATH.
+    // Resolution only — nothing is spawned from it; the runtime
+    // comparison in L0 reads it.
+    const guiResolvedTarget = searchPath(minimalGuiPath(platform, env));
+    return {
+      command,
+      args,
+      ...(resolvedTarget
+        ? { resolvedTarget, resolvedViaPath: true }
+        : {}),
+      ...(guiResolvedTarget ? { guiResolvedTarget } : {}),
+    };
+  }
+
+  const childCwd = deps.cwd ?? process.cwd();
+  const plan = resolveWin32Plan(command, args, env, fileExists, childCwd);
+  // 0.1.6: the second resolution, against the minimal GUI PATH —
+  // the identical search with only the PATH replaced. Resolution
+  // only; the runtime comparison in L0 reads `guiResolvedTarget`.
+  const guiPath = minimalGuiPath(platform, env);
+  const guiEnv: NodeJS.ProcessEnv = { ...env };
+  let guiHasPath = false;
+  for (const key of Object.keys(guiEnv)) {
+    if (key.toLowerCase() === "path") {
+      guiEnv[key] = guiPath;
+      guiHasPath = true;
+    }
+  }
+  if (!guiHasPath) guiEnv.PATH = guiPath;
+  const guiPlan = resolveWin32Plan(
+    command,
+    args,
+    guiEnv,
+    fileExists,
+    childCwd,
+  );
+  if (guiPlan.resolvedTarget) {
+    plan.guiResolvedTarget = guiPlan.resolvedTarget;
+  }
+  return plan;
 }
 
 /**
@@ -478,7 +569,7 @@ export function describeSpawn(
   }
   if (plan.resolvedViaPath) {
     warnings.push(
-      "note: the command was resolved through the caller's PATH — a GUI host running with a minimal PATH may resolve it to a different binary, or not at all; plugpass inherits the caller's PATH and does not simulate a GUI host's PATH",
+      "note: the command was resolved through the caller's PATH — a GUI host running with a minimal PATH may resolve it to a different binary, or not at all; plugpass inherits the caller's PATH, and for known runtimes (node, python) it also resolves the command against a documented minimal GUI PATH and reports RUNTIME_MISMATCH below when the two resolutions disagree",
     );
   }
   return { text, warnings };

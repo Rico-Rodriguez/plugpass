@@ -9,6 +9,7 @@ import { evaluateL0Url, evaluateL6, probeUrlTarget } from "./layers/l6-auth";
 import type { ModelProvider } from "./models";
 import { runProfiles } from "./profiles/engine";
 import { redactSecrets, redactUrl } from "./redact";
+import { analyzeRuntimeMismatch } from "./runtime-compare";
 import { describeSpawn, Session, OBSERVE_MS, SETTLE_MS } from "./session";
 import {
   ToolError,
@@ -301,6 +302,23 @@ export async function runCheck(
       l0.detail += ` ${spawnInfo.text}.`;
       for (const warning of spawnInfo.warnings) {
         l0.detail += ` ${warning}.`;
+      }
+      // 0.1.6 RUNTIME_MISMATCH: the command was also resolved
+      // against a documented minimal GUI PATH (resolution only —
+      // resolveSpawnPlan). When the two resolutions land on
+      // different runtimes, L0 warns; it fails only when the
+      // GUI-resolved runtime violates a floor the server declares
+      // for itself. Unknown binaries are never probed (see
+      // runtime-compare.ts for the design and its safety line).
+      const runtime = await analyzeRuntimeMismatch({
+        callerTarget: session.spawnPlan.resolvedTarget,
+        guiTarget: session.spawnPlan.guiResolvedTarget,
+        target,
+        cwd: target.cwd ?? process.cwd(),
+      });
+      if (runtime) {
+        l0.detail += ` ${runtime.text}`;
+        if (runtime.fail) l0.ok = false;
       }
     }
     // Disclosure only: a server that completed the handshake and then

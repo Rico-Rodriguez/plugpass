@@ -126,6 +126,18 @@ plugpass check --config <path-to-config.json>
 
 In config mode, plugpass prints which file it read and checks **every** entry under `mcpServers`, each reported by name.
 
+## Plugpass as an MCP server: `plugpass serve`
+
+Since 0.1.7, Plugpass can also run as an MCP server itself:
+
+```sh
+npx plugpass serve
+```
+
+Serve mode speaks MCP over stdio and exposes one tool, `check_server`. Give it the command line of the server to check (for example `npx @playwright/mcp`), plus optional `args`, an `only` layer list, and a `timeoutMs` budget, and it runs the same check the CLI runs and returns the report as tool content: the verdict (GREEN or NOT GREEN), the one-line summary, and one result per layer, as readable text and as structured content. A NOT GREEN verdict is a normal result, not a tool error; a tool error means the check itself could not run (for example a command that does not exist). L4, L5 and L6 report SKIP in serve mode: the eval needs a model provider, the profiles need a profile set, and L6 needs a URL target.
+
+Any MCP host can load Plugpass this way (point the host's config at `npx plugpass serve`), and MCP directories that introspect servers, such as Glama, can list it: the Dockerfile in this repo builds an image whose entrypoint is serve mode. Stdout in serve mode carries JSON-RPC only and all logging goes to stderr, the same rule the L1 layer checks on other servers.
+
 ## JSON report (`--json`)
 
 With `--json`, stdout is a single JSON document with the same content as the terminal report — target (`command`/`args`, or `url` for a remote target), per-layer results (`layer`, `label`, `ok`, `status`, `detail`, plus structured `findings` for L3, the full `eval` data — per-tool verdicts and transcripts — for L4 when the eval ran, per-profile `profiles` results for L5 when profiles ran, and the step-by-step `auth` chain for L6 on URL targets; a layer's status is `"SKIP"` when it didn't run), `serverInfo`, a one-line `summary`, and the overall `verdict` (`"GREEN"` / `"NOT GREEN"`) and `green` boolean. Terminal output is unchanged when `--json` is not passed, so the JSON form is safe to add to an existing CI job:

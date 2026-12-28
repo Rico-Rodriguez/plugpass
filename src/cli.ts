@@ -16,6 +16,7 @@ import {
   type JsonConfigEntry,
 } from "./report/json";
 import { renderServerReport, renderSummary } from "./report/render";
+import { runServe } from "./serve";
 import {
   PLUGPASS_VERSION,
   ToolError,
@@ -34,6 +35,9 @@ Usage:
                                                (L0 reachability + L6 auth chain;
                                                L1–L5 apply to stdio servers)
   plugpass check --config <host-config.json>   check every server in a host config
+  plugpass serve                               run plugpass as an MCP server on stdio,
+                                               exposing the check itself as the
+                                               check_server tool
 
 Options:
   --config <path>    Claude Desktop / Cursor style config ({ "mcpServers": { ... } })
@@ -461,6 +465,13 @@ async function main(): Promise<number> {
   ) {
     console.log(USAGE);
     return argv.length === 0 ? 2 : 0;
+  }
+  if (argv[0] === "serve") {
+    if (argv.length > 1) {
+      console.error("plugpass: serve takes no arguments");
+      return 2;
+    }
+    return runServe();
   }
   if (argv[0] !== "check") {
     console.error(USAGE);
